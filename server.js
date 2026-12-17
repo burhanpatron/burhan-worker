@@ -125,7 +125,6 @@ async function sendTelegramBot(token, chatId, text, imageData, imageName, imageU
     form.append('chat_id', chatId);
     form.append('caption', text);
     form.append('photo', new Blob([parsed.buffer], { type: parsed.mime }), parsed.filename);
-
     const res = await fetch(`${base}/sendPhoto`, { method: 'POST', body: form });
     const data = await res.json();
     if (!data.ok) throw new Error(data.description || 'TG Bot fotoğraf hatası');
@@ -160,7 +159,6 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
     const form = new FormData();
     form.append('payload_json', JSON.stringify({ content: text }));
     form.append('files[0]', new Blob([parsed.buffer], { type: parsed.mime }), parsed.filename);
-
     const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
       method: 'POST',
       headers: { Authorization: authHeader },
@@ -212,7 +210,7 @@ async function runJobLoop(job) {
   job.lastKeyCheck = Date.now();
   saveActiveJobs();
 
-  addJobLog(job, `Başlatıldı (7/24 Sunucu): ${accounts.length} Hesap, ${targets.length} Hedef`, 'info');
+  addJobLog(job, `Başlatıldı (Bağımsız Süreler): ${accounts.length} Hesap, ${targets.length} Hedef`, 'info');
 
   const tgClients = new Map();
   if (platform === 'telegram') {
@@ -236,11 +234,15 @@ async function runJobLoop(job) {
 
   let successCount = 0;
   let errorCount = 0;
-  const maxQueueLen = Math.max(...accounts.map((a) => a.messages.length), 0);
 
-  try {
+  // Her hesap için bağımsız paralel döngü
+  async function runAccountWorker(acc, accIdx) {
+    if (!acc.messages || acc.messages.length === 0) return;
+    const accDelay = Math.max(1, Number(acc.delaySec) || Number(delaySec) || 2);
+    addJobLog(job, `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn aralıkla, ${acc.messages.length} mesaj)`, 'info');
+
     do {
-      for (let mIdx = 0; mIdx < maxQueueLen; mIdx++) {
+      for (let mIdx = 0; mIdx < acc.messages.length; mIdx++) {
         if (job.shouldStop) break;
 
         if (Date.now() - job.lastKeyCheck > 20000) {
@@ -255,10 +257,7 @@ async function runJobLoop(job) {
           }
         }
 
-        const acc = accounts[mIdx % accounts.length];
-        if (!acc.messages || acc.messages.length === 0) continue;
-
-        const rawMsg = acc.messages[mIdx % acc.messages.length];
+        const rawMsg = acc.messages[mIdx];
         const finalMsg = applyRandomSuffix(rawMsg, randomSuffix);
 
         for (let tIdx = 0; tIdx < targets.length; tIdx++) {
@@ -284,30 +283,32 @@ async function runJobLoop(job) {
             } else if (platform === 'discord') {
               await sendDiscord(acc.token.trim(), target, finalMsg, imageData, imageName);
             } else {
-              addJobLog(job, `[WA Kuyruk] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'info');
+              addJobLog(job, `[WA #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'info');
             }
             successCount++;
-            addJobLog(job, `[OK] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'success');
+            addJobLog(job, `[OK #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'success');
           } catch (err) {
             errorCount++;
-            addJobLog(job, `[HATA] -> ${target}: ${err.message}`, 'error');
+            addJobLog(job, `[HATA #${accIdx + 1}] -> ${target}: ${err.message}`, 'error');
           }
         }
 
-        job.processed = mIdx + 1;
+        job.processed++;
         job.successCount = successCount;
         job.errorCount = errorCount;
 
-        if (!job.shouldStop && (mIdx < maxQueueLen - 1 || loop)) {
-          for (let s = delaySec; s > 0; s--) {
+        if (!job.shouldStop && (mIdx < acc.messages.length - 1 || loop)) {
+          for (let s = accDelay; s > 0; s--) {
             if (job.shouldStop) break;
-            job.countdownLabel = `${s} sn bekleniyor...`;
             await new Promise((r) => setTimeout(r, 1000));
           }
-          job.countdownLabel = '';
         }
       }
     } while (loop && !job.shouldStop);
+  }
+
+  try {
+    await Promise.all(accounts.map((acc, idx) => runAccountWorker(acc, idx)));
   } finally {
     for (const client of tgClients.values()) {
       try {
@@ -353,6 +354,7 @@ app.post('/start', (req, res) => {
     normalizedAccounts = accounts.slice(0, MAX_ACCOUNTS).map((a) => ({
       token: String(a.token || '').trim(),
       mode: a.mode || mode || 'bot',
+      delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
       messages: Array.isArray(a.messages)
         ? a.messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
         : [],
@@ -364,6 +366,7 @@ app.post('/start', (req, res) => {
     normalizedAccounts = tokens.slice(0, MAX_ACCOUNTS).map((t) => ({
       token: String(t).trim(),
       mode: mode || 'bot',
+      delaySec: Math.max(1, Number(delaySec) || 2),
       messages: cleanMsgs,
     })).filter((a) => a.token);
   }
@@ -458,8 +461,6 @@ app.get('/status', (req, res) => {
 app.listen(PORT, () => {
   console.log(`burhan-worker ${PORT} portunda çalışıyor.`);
   restoreActiveJobs();
-
-  // Render uyku moduna girmesin diye 10 dakikada bir kendini uyandır
   setInterval(() => {
     fetch(`${RENDER_URL}/ping`).catch(() => {});
   }, 10 * 60 * 1000);
