@@ -20,6 +20,7 @@ function getOrCreateJob(key, platform) {
     jobs.set(id, {
       isRunning: false,
       shouldStop: false,
+      stopReason: '',
       status: 'idle',
       statusLabel: 'Hazır',
       progressPct: 0,
@@ -28,7 +29,8 @@ function getOrCreateJob(key, platform) {
       alert: null,
       logs: [],
       timer: null,
-      sleepResolve: null
+      sleepResolve: null,
+      lastKeyCheck: 0
     });
   }
   return jobs.get(id);
@@ -129,12 +131,14 @@ async function sendTelegramMessage(token, chatId, text, imageObj = null) {
   return lastData;
 }
 
-async function sendDiscordMessage(tokenOrWebhook, channelId, text, imageObj = null) {
+async function sendDiscordMessage(tokenOrWebhook, channelId, text, imageObj = null, mode = 'bot') {
   const isWebhook = tokenOrWebhook.startsWith('https://discord.com/api/webhooks/') || tokenOrWebhook.startsWith('https://discordapp.com/api/webhooks/');
   const chunks = splitMessageChunks(text, 2000);
   const targetUrl = isWebhook
     ? tokenOrWebhook
     : `https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`;
+
+  const authHeader = mode === 'user' ? tokenOrWebhook : `Bot ${tokenOrWebhook}`;
 
   for (let idx = 0; idx < chunks.length; idx++) {
     const chunk = chunks[idx];
@@ -147,7 +151,7 @@ async function sendDiscordMessage(tokenOrWebhook, channelId, text, imageObj = nu
       fd.append('files[0]', base64ToBlob(imageObj.base64, imageObj.mime), imageObj.name || 'image.png');
       fetchOpts = {
         method: 'POST',
-        headers: isWebhook ? {} : { 'Authorization': `Bot ${tokenOrWebhook}` },
+        headers: isWebhook ? {} : { 'Authorization': authHeader },
         body: fd
       };
     } else {
@@ -155,7 +159,7 @@ async function sendDiscordMessage(tokenOrWebhook, channelId, text, imageObj = nu
         method: 'POST',
         headers: isWebhook
           ? { 'Content-Type': 'application/json' }
-          : { 'Content-Type': 'application/json', 'Authorization': `Bot ${tokenOrWebhook}` },
+          : { 'Content-Type': 'application/json', 'Authorization': authHeader },
         body: JSON.stringify({ content: chunk })
       };
     }
@@ -170,10 +174,10 @@ async function sendDiscordMessage(tokenOrWebhook, channelId, text, imageObj = nu
       } catch (_) {}
       const lower = errMsg.toLowerCase();
       if (res.status === 429 || lower.includes('rate limit')) {
-        throw new Error('MUTE_RATE_LIMIT: Discord botuna hız sınırı / slowmode (mute) uygulandı!');
+        throw new Error('MUTE_RATE_LIMIT: Discord hesabına hız sınırı / slowmode (mute) uygulandı!');
       }
       if (res.status === 403 || lower.includes('missing permissions') || lower.includes('cannot send messages') || lower.includes('timed out') || lower.includes('disabled')) {
-        throw new Error('MUTE_PERM: Discord botuna MUTE (timeout) atılmış veya kanala yazma yetkisi yok!');
+        throw new Error('MUTE_PERM: Discord hesabına MUTE (timeout) atılmış veya kanala yazma yetkisi yok!');
       }
       throw new Error(errMsg);
     }
@@ -207,10 +211,26 @@ function waitJobCountdown(job, seconds) {
   });
 }
 
+async function checkKillSwitch(job, key, deviceId) {
+  const now = Date.now();
+  if (now - job.lastKeyCheck < 5000) return true;
+  job.lastKeyCheck = now;
+  try {
+    const auth = await verifyKey(key, deviceId);
+    if (!auth || !auth.ok) {
+      job.shouldStop = true;
+      job.stopReason = 'revoked';
+      return false;
+    }
+  } catch (_) {}
+  return true;
+}
+
 async function runJob(job, payload) {
-  const { platform, tokens, chatIds, delaySec, messages, loopMode, randomTag, imageObj } = payload;
+  const { key, deviceId, platform, mode = 'bot', tokens, chatIds, delaySec, messages, loopMode, randomTag, imageObj } = payload;
   job.isRunning = true;
   job.shouldStop = false;
+  job.stopReason = '';
   job.status = 'running';
   job.statusLabel = platform === 'discord' ? 'Discord Gönderiyor...' : 'Gönderiliyor...';
   job.progressPct = 0;
@@ -218,10 +238,22 @@ async function runJob(job, payload) {
   job.countdownLabel = '';
   job.alert = null;
   job.logs = [];
+  job.lastKeyCheck = Date.now();
+
+  const unitLabel = mode === 'user' ? 'Hesap' : 'Bot';
+
+  if (platform === 'telegram' && mode === 'user') {
+    job.isRunning = false;
+    job.status = 'stopped';
+    job.statusLabel = 'Desteklenmiyor';
+    job.alert = { message: 'Telegram Kullanıcı Hesabı (StringSession) modu için sunucuda GramJS kütüphanesi henüz aktif değil. Lütfen TG Bot sekmesini kullanın.', type: 'error' };
+    addJobLog(job, 'Telegram Kullanıcı Hesabı modu henüz sunucuya eklenmedi.', 'warn');
+    return;
+  }
 
   addJobLog(
     job,
-    `Başlatıldı (7/24 Sunucu): ${tokens.length} bot, ${messages.length} mesaj, ${delaySec} sn aralıkla${loopMode ? ' (döngü açık)' : ''}${imageObj ? ' (görselli)' : ''} gönderilecek.`,
+    `Başlatıldı (7/24 Sunucu): ${tokens.length} ${unitLabel.toLowerCase()}, ${messages.length} mesaj, ${delaySec} sn aralıkla${loopMode ? ' (döngü açık)' : ''}${imageObj ? ' (görselli)' : ''} gönderilecek.`,
     'info'
   );
 
@@ -241,28 +273,33 @@ async function runJob(job, payload) {
 
         for (let c = 0; c < targetChats.length; c++) {
           if (job.shouldStop) break;
+
+          // 7/24 Kill-Switch: Key iptal edildiyse anında durdur
+          const alive = await checkKillSwitch(job, key, deviceId);
+          if (!alive) break;
+
           const finalMsg = randomTag ? appendRandomSpamTag(baseMsg) : baseMsg;
           const preview = finalMsg.length > 45 ? `${finalMsg.slice(0, 45)}...` : finalMsg;
           try {
             if (platform === 'discord') {
-              await sendDiscordMessage(tok, targetChats[c], finalMsg, imageObj);
+              await sendDiscordMessage(tok, targetChats[c], finalMsg, imageObj, mode);
               successCount += 1;
-              addJobLog(job, `[Tur ${round} • Bot ${t + 1}${isWebhook ? '' : ` → Kanal ${c + 1}`} • ${i + 1}/${messages.length}] Gönderildi: "${preview}"`, 'success');
+              addJobLog(job, `[Tur ${round} • ${unitLabel} ${t + 1}${isWebhook ? '' : ` → Kanal ${c + 1}`} • ${i + 1}/${messages.length}] Gönderildi: "${preview}"`, 'success');
             } else {
               await sendTelegramMessage(tok, targetChats[c], finalMsg, imageObj);
               successCount += 1;
-              addJobLog(job, `[Tur ${round} • Bot ${t + 1} → Chat ${c + 1} • ${i + 1}/${messages.length}] Gönderildi: "${preview}"`, 'success');
+              addJobLog(job, `[Tur ${round} • ${unitLabel} ${t + 1} → Chat ${c + 1} • ${i + 1}/${messages.length}] Gönderildi: "${preview}"`, 'success');
             }
           } catch (err) {
             if (err.message.startsWith('MUTE_')) {
               const cleanMsg = err.message.replace(/^MUTE_[A-Z_]+:\s*/, '');
               job.status = 'stopped';
               job.statusLabel = 'MUTE / Yetki Yok';
-              const targetLabel = platform === 'discord' ? `Bot ${t + 1}` : `Bot ${t + 1} (Chat ${c + 1})`;
+              const targetLabel = platform === 'discord' ? `${unitLabel} ${t + 1}` : `${unitLabel} ${t + 1} (Chat ${c + 1})`;
               job.alert = { message: `⚠️ ${targetLabel}: ${cleanMsg}`, type: 'error' };
               addJobLog(job, `[MUTE TESPİTİ • ${targetLabel}] ${cleanMsg}`, 'warn');
             } else {
-              const targetLabel = platform === 'discord' ? `Bot ${t + 1}` : `Bot ${t + 1} → Chat ${c + 1}`;
+              const targetLabel = platform === 'discord' ? `${unitLabel} ${t + 1}` : `${unitLabel} ${t + 1} → Chat ${c + 1}`;
               addJobLog(job, `[Tur ${round} • ${targetLabel}] Hata: ${err.message}`, 'error');
             }
           }
@@ -285,7 +322,12 @@ async function runJob(job, payload) {
   job.isRunning = false;
   job.countdownLabel = '';
 
-  if (job.shouldStop) {
+  if (job.stopReason === 'revoked') {
+    job.status = 'stopped';
+    job.statusLabel = 'Key İptal Edildi';
+    addJobLog(job, 'Erişim anahtarı yönetici tarafından kapatıldığı için gönderim anında durduruldu (Kill-Switch).', 'warn');
+    job.alert = { message: 'Erişim anahtarı iptal edildi. İşlem sunucu tarafından durduruldu.', type: 'error' };
+  } else if (job.shouldStop) {
     job.status = 'stopped';
     job.statusLabel = 'Durduruldu';
     addJobLog(job, 'Gönderim kullanıcı tarafından durduruldu.', 'warn');
@@ -303,7 +345,7 @@ app.get('/ping', (req, res) => res.json({ ok: true, time: Date.now() }));
 
 app.post('/api/start', async (req, res) => {
   try {
-    const { key, deviceId, platform, tokens, chatIds, delaySec, messages, loopMode, randomTag, imageObj } = req.body || {};
+    const { key, deviceId, platform, mode = 'bot', tokens, chatIds, delaySec, messages, loopMode, randomTag, imageObj } = req.body || {};
     if (!key || !deviceId || !platform) {
       return res.status(400).json({ ok: false, error: 'Eksik bilgi.' });
     }
@@ -321,7 +363,10 @@ app.post('/api/start', async (req, res) => {
     const safeDelay = Math.min(1000, Math.max(1, parseInt(delaySec, 10) || 1));
 
     runJob(job, {
+      key,
+      deviceId,
       platform,
+      mode: mode === 'user' ? 'user' : 'bot',
       tokens: cleanTokens,
       chatIds: cleanChats,
       delaySec: safeDelay,
@@ -339,13 +384,15 @@ app.post('/api/start', async (req, res) => {
 
 app.post('/api/stop', async (req, res) => {
   const { key, deviceId, platform } = req.body || {};
-  if (!key || !deviceId || !platform) return res.status(400).json({ ok: false });
-  const auth = await verifyKey(key, deviceId);
-  if (!auth || !auth.ok) return res.status(403).json({ ok: false });
+  if (!key || !platform) return res.status(400).json({ ok: false });
 
   const job = getOrCreateJob(key, platform);
   if (job.isRunning) {
     job.shouldStop = true;
+    const auth = await verifyKey(key, deviceId || '');
+    if (!auth || !auth.ok) {
+      job.stopReason = 'revoked';
+    }
     if (job.timer) {
       clearInterval(job.timer);
       job.timer = null;
