@@ -35,47 +35,83 @@ const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
 const jobs = new Map();
-const waSessions = new Map(); // phone -> { sock, ready }
+const waSessions = new Map(); // phone -> { sock, ready, reconnecting }
 
 function cleanPhone(raw) {
   return String(raw || '').replace(/\D/g, '');
 }
 
-async function getOrCreateWaSocket(rawPhone) {
+async function clearWaSession(rawPhone) {
+  const phone = cleanPhone(rawPhone);
+  const existing = waSessions.get(phone);
+  if (existing && existing.sock) {
+    try { existing.sock.ev.removeAllListeners(); } catch {}
+    try { existing.sock.end(); } catch {}
+  }
+  waSessions.delete(phone);
+  const authPath = path.join(WA_AUTH_DIR, phone);
+  try { fs.rmSync(authPath, { recursive: true, force: true }); } catch {}
+}
+
+async function getOrCreateWaSocket(rawPhone, forceNew = false) {
   const phone = cleanPhone(rawPhone);
   if (!phone) throw new Error('Geçersiz telefon numarası');
 
-  const existing = waSessions.get(phone);
-  if (existing && existing.sock) return existing;
+  if (forceNew) {
+    await clearWaSession(phone);
+  } else {
+    const existing = waSessions.get(phone);
+    if (existing && existing.sock && existing.ready) {
+      return existing;
+    }
+    if (existing && existing.sock && !existing.ready) {
+      try { existing.sock.ev.removeAllListeners(); } catch {}
+      try { existing.sock.end(); } catch {}
+      waSessions.delete(phone);
+    }
+  }
 
   const authPath = path.join(WA_AUTH_DIR, phone);
   const { state, saveCreds } = await useMultiFileAuthState(authPath);
   const { version } = await fetchLatestBaileysVersion();
 
-  const sessionObj = { sock: null, ready: false };
+  const sessionObj = { sock: null, ready: false, reconnecting: false };
   const sock = makeWASocket({
     version,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     auth: state,
     browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    markOnlineOnConnect: false,
+    connectTimeoutMs: 60000,
+    keepAliveIntervalMs: 25000,
   });
 
   sessionObj.sock = sock;
   waSessions.set(phone, sessionObj);
 
   sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', (update) => {
+  sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
     if (connection === 'open') {
       sessionObj.ready = true;
+      sessionObj.reconnecting = false;
       console.log(`[WA] ${phone} bağlandı.`);
     } else if (connection === 'close') {
       sessionObj.ready = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
+      console.log(`[WA] ${phone} kapandı. Kod:`, statusCode);
+
       if (statusCode === DisconnectReason.loggedOut) {
         waSessions.delete(phone);
         try { fs.rmSync(authPath, { recursive: true, force: true }); } catch {}
+      } else if (!sessionObj.reconnecting) {
+        sessionObj.reconnecting = true;
+        setTimeout(() => {
+          getOrCreateWaSocket(phone, false).catch((e) => {
+            console.log(`[WA] ${phone} yeniden bağlanma hatası:`, e.message);
+          });
+        }, 3000);
       }
     }
   });
@@ -83,9 +119,23 @@ async function getOrCreateWaSocket(rawPhone) {
   return sessionObj;
 }
 
+async function waitForWaOpen(sessionObj, timeoutMs = 15000) {
+  if (sessionObj.ready) return true;
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (sessionObj.ready) return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return sessionObj.ready;
+}
+
 async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, imageName) {
   const phone = cleanPhone(rawPhone);
-  const session = await getOrCreateWaSocket(phone);
+  const session = await getOrCreateWaSocket(phone, false);
+  const isOpen = await waitForWaOpen(session, 15000);
+  if (!isOpen) {
+    throw new Error('WhatsApp bağlantısı açık değil. Lütfen yeniden eşleştirin.');
+  }
   const sock = session.sock;
 
   let jid = targetNameOrJid.trim();
@@ -432,16 +482,26 @@ app.post('/wa/pair', async (req, res) => {
     if (!phone || phone.length < 10) {
       return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
     }
-    const session = await getOrCreateWaSocket(phone);
-    if (session.sock.authState?.creds?.registered) {
-      return res.json({ ok: true, alreadyPaired: true, code: 'BAGLI' });
-    }
-    await new Promise((r) => setTimeout(r, 1500));
+
+    // Eski yarım veya kopmuş oturum varsa her zaman sıfırdan temizle
+    const session = await getOrCreateWaSocket(phone, true);
+
+    await new Promise((r) => setTimeout(r, 2000));
     const code = await session.sock.requestPairingCode(phone);
     const formatted = code.match(/.{1,4}/g)?.join('-') || code;
     res.json({ ok: true, alreadyPaired: false, code: formatted });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message || 'Eşleştirme kodu alınamadı' });
+  }
+});
+
+app.post('/wa/logout', async (req, res) => {
+  try {
+    const phone = cleanPhone(req.body?.phone);
+    if (phone) await clearWaSession(phone);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
   }
 });
 
