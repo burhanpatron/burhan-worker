@@ -21,6 +21,7 @@ const TG_API_HASH = process.env.TG_API_HASH || '1c90ca135411336c51bcc1e15693c846
 const MAX_ACCOUNTS = 30;
 const MAX_TARGETS = 10;
 const MAX_LINES = 95000;
+const DEFAULT_EMOJIS = ['🚀', '🔥', '💫', '🏆', '🎁', '🔞', '🔊', '🏴‍☠️'];
 const JOBS_FILE = path.join(__dirname, 'active_jobs.json');
 
 const jobs = new Map();
@@ -64,7 +65,7 @@ function restoreActiveJobs() {
         config,
       };
       jobs.set(jobKey, job);
-      addJobLog(job, 'Render bakım/restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
+      addJobLog(job, 'Ubuntu VPS bakım/restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
       runJobLoop(job);
     }
   } catch {}
@@ -76,10 +77,18 @@ function addJobLog(job, message, type = 'info') {
   if (job.logs.length > 100) job.logs.pop();
 }
 
-function applyRandomSuffix(text, useRandom) {
-  if (!useRandom) return text;
-  const code = Math.floor(10000 + Math.random() * 90000);
-  return `${text} #${code}`;
+function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
+  let out = text;
+  if (useRandomEmoji) {
+    const list = Array.isArray(emojiList) && emojiList.length > 0 ? emojiList : DEFAULT_EMOJIS;
+    const emoji = list[Math.floor(Math.random() * list.length)];
+    out = `${out} ${emoji}`;
+  }
+  if (useRandomSuffix) {
+    const code = Math.floor(10000 + Math.random() * 90000);
+    out = `${out} #${code}`;
+  }
+  return out;
 }
 
 function parseDataUrl(dataUrl, fallbackName = 'image.png') {
@@ -193,6 +202,8 @@ async function runJobLoop(job) {
     delaySec,
     loop,
     randomSuffix,
+    randomEmoji,
+    randomEmojis,
     imageUrl,
     imageData,
     imageName,
@@ -258,7 +269,7 @@ async function runJobLoop(job) {
         }
 
         const rawMsg = acc.messages[mIdx];
-        const finalMsg = applyRandomSuffix(rawMsg, randomSuffix);
+        const finalMsg = applyDecorations(rawMsg, randomSuffix, randomEmoji, randomEmojis);
 
         for (let tIdx = 0; tIdx < targets.length; tIdx++) {
           if (job.shouldStop) break;
@@ -342,6 +353,8 @@ app.post('/start', (req, res) => {
     delaySec = 2,
     loop = false,
     randomSuffix = false,
+    randomEmoji = false,
+    randomEmojis = DEFAULT_EMOJIS,
     imageUrl = '',
     imageData = '',
     imageName = '',
@@ -406,6 +419,8 @@ app.post('/start', (req, res) => {
       delaySec: Math.max(1, Number(delaySec) || 2),
       loop: Boolean(loop),
       randomSuffix: Boolean(randomSuffix),
+      randomEmoji: Boolean(randomEmoji),
+      randomEmojis: Array.isArray(randomEmojis) && randomEmojis.length > 0 ? randomEmojis : DEFAULT_EMOJIS,
       imageUrl: imageUrl || '',
       imageData: imageData || '',
       imageName: imageName || 'photo.png',
