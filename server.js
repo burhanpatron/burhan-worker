@@ -187,7 +187,7 @@ function restoreActiveJobs() {
     const raw = fs.readFileSync(JOBS_FILE, 'utf8');
     const saved = JSON.parse(raw || '{}');
     for (const [jobKey, config] of Object.entries(saved)) {
-      if (!config || !config.accounts || !config.targets) continue;
+      if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
       const job = {
         isRunning: false,
         shouldStop: false,
@@ -204,7 +204,7 @@ function restoreActiveJobs() {
         config,
       };
       jobs.set(jobKey, job);
-      addJobLog(job, 'Ubuntu VPS bakım/restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
+      addJobLog(job, 'VPS bakım/restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
       runJobLoop(job);
     }
   } catch {}
@@ -333,6 +333,26 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
   }
 }
 
+/* TOKEN HARİÇ GÜVENLİ İZLEME VERİSİ */
+function buildMonitorSnapshot(config) {
+  if (!config) return null;
+  return {
+    targets: Array.isArray(config.targets) ? config.targets : [],
+    loop: Boolean(config.loop),
+    randomSuffix: Boolean(config.randomSuffix),
+    randomEmoji: Boolean(config.randomEmoji),
+    hasImage: Boolean(config.imageData || config.imageUrl),
+    imageName: config.imageName || '',
+    accounts: (config.accounts || []).map((a) => ({
+      mode: a.mode || 'bot',
+      chatId: String(a.chatId || '').trim(),
+      delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 2),
+      lineCount: Array.isArray(a.messages) ? a.messages.length : 0,
+      messages: Array.isArray(a.messages) ? a.messages.join('\n') : '',
+    })),
+  };
+}
+
 async function runJobLoop(job) {
   const {
     platform,
@@ -360,7 +380,7 @@ async function runJobLoop(job) {
   job.lastKeyCheck = Date.now();
   saveActiveJobs();
 
-  addJobLog(job, `Başlatıldı (Bağımsız Süreler): ${accounts.length} Hesap, ${targets.length} Hedef`, 'info');
+  addJobLog(job, `Başlatıldı (Özel Chat ID & Bağımsız Süreler): ${accounts.length} Hesap, ${targets.length} Ortak Hedef`, 'info');
 
   const tgClients = new Map();
   if (platform === 'telegram') {
@@ -388,7 +408,19 @@ async function runJobLoop(job) {
   async function runAccountWorker(acc, accIdx) {
     if (!acc.messages || acc.messages.length === 0) return;
     const accDelay = Math.max(1, Number(acc.delaySec) || Number(delaySec) || 2);
-    addJobLog(job, `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn aralıkla, ${acc.messages.length} mesaj)`, 'info');
+    const customChatId = String(acc.chatId || '').trim();
+    const accTargets = customChatId ? [customChatId] : targets;
+
+    if (!accTargets || accTargets.length === 0) {
+      addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
+      return;
+    }
+
+    addJobLog(
+      job,
+      `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn, ${acc.messages.length} mesaj, hedef: ${customChatId ? 'Özel ' + customChatId : accTargets.length + ' ortak'})`,
+      'info'
+    );
 
     do {
       for (let mIdx = 0; mIdx < acc.messages.length; mIdx++) {
@@ -409,9 +441,9 @@ async function runJobLoop(job) {
         const rawMsg = acc.messages[mIdx];
         const finalMsg = applyDecorations(rawMsg, randomSuffix, randomEmoji, randomEmojis);
 
-        for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+        for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
           if (job.shouldStop) break;
-          const target = targets[tIdx].trim();
+          const target = accTargets[tIdx].trim();
           if (!target) continue;
 
           try {
@@ -483,7 +515,6 @@ app.post('/wa/pair', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
     }
 
-    // Eski yarım veya kopmuş oturum varsa her zaman sıfırdan temizle
     const session = await getOrCreateWaSocket(phone, true);
 
     await new Promise((r) => setTimeout(r, 2000));
@@ -535,6 +566,7 @@ app.post('/start', (req, res) => {
     normalizedAccounts = accounts.slice(0, MAX_ACCOUNTS).map((a) => ({
       token: String(a.token || '').trim(),
       mode: a.mode || mode || 'bot',
+      chatId: String(a.chatId || '').trim(),
       delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
       messages: Array.isArray(a.messages)
         ? a.messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
@@ -547,6 +579,7 @@ app.post('/start', (req, res) => {
     normalizedAccounts = tokens.slice(0, MAX_ACCOUNTS).map((t) => ({
       token: String(t).trim(),
       mode: mode || 'bot',
+      chatId: '',
       delaySec: Math.max(1, Number(delaySec) || 2),
       messages: cleanMsgs,
     })).filter((a) => a.token);
@@ -556,8 +589,10 @@ app.post('/start', (req, res) => {
     ? targets.map((t) => String(t).trim()).filter(Boolean).slice(0, MAX_TARGETS)
     : [];
 
-  if (!normalizedAccounts.length || !normalizedTargets.length) {
-    return res.status(400).json({ ok: false, error: 'Hesap/Token ve hedef alanları boş olamaz.' });
+  const hasCustomChatId = normalizedAccounts.some((a) => a.chatId);
+
+  if (!normalizedAccounts.length || (!normalizedTargets.length && !hasCustomChatId)) {
+    return res.status(400).json({ ok: false, error: 'Hesap/Token ve en az 1 hedef veya özel Chat ID gerekli.' });
   }
 
   const jobKey = getJobKey(key, platform);
@@ -624,6 +659,7 @@ app.get('/status', (req, res) => {
       processed: 0,
       total: 0,
       logs: [],
+      monitor: null,
     });
   }
   res.json({
@@ -638,11 +674,12 @@ app.get('/status', (req, res) => {
     countdownLabel: job.countdownLabel,
     alert: job.alert,
     logs: job.logs,
+    monitor: buildMonitorSnapshot(job.config),
   });
 });
 
 app.listen(PORT, () => {
-  console.log(`burhan-worker ${PORT} portunda çalışıyor.`);
+  console.log(`HASDEDELER TOOL worker ${PORT} portunda çalışıyor.`);
   restoreActiveJobs();
   setInterval(() => {
     fetch(`${RENDER_URL}/ping`).catch(() => {});
