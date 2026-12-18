@@ -2,9 +2,16 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const pino = require('pino');
 const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+} = require('@whiskeysockets/baileys');
 
 const app = express();
 app.use(cors());
@@ -23,8 +30,90 @@ const MAX_TARGETS = 10;
 const MAX_LINES = 95000;
 const DEFAULT_EMOJIS = ['🚀', '🔥', '💫', '🏆', '🎁', '🔞', '🔊', '🏴‍☠️'];
 const JOBS_FILE = path.join(__dirname, 'active_jobs.json');
+const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
+
+if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
 const jobs = new Map();
+const waSessions = new Map(); // phone -> { sock, ready }
+
+function cleanPhone(raw) {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+async function getOrCreateWaSocket(rawPhone) {
+  const phone = cleanPhone(rawPhone);
+  if (!phone) throw new Error('Geçersiz telefon numarası');
+
+  const existing = waSessions.get(phone);
+  if (existing && existing.sock) return existing;
+
+  const authPath = path.join(WA_AUTH_DIR, phone);
+  const { state, saveCreds } = await useMultiFileAuthState(authPath);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sessionObj = { sock: null, ready: false };
+  const sock = makeWASocket({
+    version,
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+    auth: state,
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+  });
+
+  sessionObj.sock = sock;
+  waSessions.set(phone, sessionObj);
+
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('connection.update', (update) => {
+    const { connection, lastDisconnect } = update;
+    if (connection === 'open') {
+      sessionObj.ready = true;
+      console.log(`[WA] ${phone} bağlandı.`);
+    } else if (connection === 'close') {
+      sessionObj.ready = false;
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      if (statusCode === DisconnectReason.loggedOut) {
+        waSessions.delete(phone);
+        try { fs.rmSync(authPath, { recursive: true, force: true }); } catch {}
+      }
+    }
+  });
+
+  return sessionObj;
+}
+
+async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, imageName) {
+  const phone = cleanPhone(rawPhone);
+  const session = await getOrCreateWaSocket(phone);
+  const sock = session.sock;
+
+  let jid = targetNameOrJid.trim();
+  if (!jid.includes('@')) {
+    const groups = await sock.groupFetchAllParticipating();
+    const targetLower = jid.toLowerCase();
+    const found = Object.values(groups).find(
+      (g) => (g.subject || '').toLowerCase() === targetLower
+    ) || Object.values(groups).find(
+      (g) => (g.subject || '').toLowerCase().includes(targetLower)
+    );
+    if (!found) {
+      throw new Error(`WhatsApp grubu bulunamadı: "${jid}"`);
+    }
+    jid = found.id;
+  }
+
+  const parsed = parseDataUrl(imageData, imageName);
+  if (parsed) {
+    await sock.sendMessage(jid, {
+      image: parsed.buffer,
+      caption: text,
+      mimetype: parsed.mime,
+    });
+  } else {
+    await sock.sendMessage(jid, { text });
+  }
+}
 
 function getJobKey(key, platform) {
   return `${key}::${platform}`;
@@ -246,7 +335,6 @@ async function runJobLoop(job) {
   let successCount = 0;
   let errorCount = 0;
 
-  // Her hesap için bağımsız paralel döngü
   async function runAccountWorker(acc, accIdx) {
     if (!acc.messages || acc.messages.length === 0) return;
     const accDelay = Math.max(1, Number(acc.delaySec) || Number(delaySec) || 2);
@@ -293,11 +381,11 @@ async function runJobLoop(job) {
               await sendTelegramBot(acc.token.trim(), target, finalMsg, imageData, imageName, imageUrl);
             } else if (platform === 'discord') {
               await sendDiscord(acc.token.trim(), target, finalMsg, imageData, imageName);
-            } else {
-              addJobLog(job, `[WA #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'info');
+            } else if (platform === 'whatsapp') {
+              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, imageData, imageName);
             }
             successCount++;
-            addJobLog(job, `[OK #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 35)}"`, 'success');
+            addJobLog(job, `[OK #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 40)}"`, 'success');
           } catch (err) {
             errorCount++;
             addJobLog(job, `[HATA #${accIdx + 1}] -> ${target}: ${err.message}`, 'error');
@@ -337,8 +425,28 @@ async function runJobLoop(job) {
   }
 }
 
+/* ==================== WHATSAPP EŞLEŞTİRME ENDPOINT ==================== */
+app.post('/wa/pair', async (req, res) => {
+  try {
+    const phone = cleanPhone(req.body?.phone);
+    if (!phone || phone.length < 10) {
+      return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
+    }
+    const session = await getOrCreateWaSocket(phone);
+    if (session.sock.authState?.creds?.registered) {
+      return res.json({ ok: true, alreadyPaired: true, code: 'BAGLI' });
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+    const code = await session.sock.requestPairingCode(phone);
+    const formatted = code.match(/.{1,4}/g)?.join('-') || code;
+    res.json({ ok: true, alreadyPaired: false, code: formatted });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Eşleştirme kodu alınamadı' });
+  }
+});
+
 app.get('/ping', (_req, res) => {
-  res.json({ ok: true, gramjs: true, time: new Date().toISOString() });
+  res.json({ ok: true, gramjs: true, baileys: true, time: new Date().toISOString() });
 });
 
 app.post('/start', (req, res) => {
