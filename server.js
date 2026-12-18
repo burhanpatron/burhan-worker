@@ -240,6 +240,16 @@ function parseDataUrl(dataUrl, fallbackName = 'image.png') {
   return { mime, buffer, filename: fallbackName || `image.${ext}` };
 }
 
+function normalizeAccountTargets(acc) {
+  if (Array.isArray(acc.targets) && acc.targets.length > 0) {
+    return acc.targets.map((t) => String(t).trim()).filter(Boolean).slice(0, MAX_TARGETS);
+  }
+  if (acc.chatId) {
+    return String(acc.chatId).split(',').map((t) => t.trim()).filter(Boolean).slice(0, MAX_TARGETS);
+  }
+  return [];
+}
+
 async function verifyKeyAlive(accessKey) {
   if (!SUPABASE_URL || !SUPABASE_KEY || SUPABASE_URL.includes('your-project')) {
     return true;
@@ -343,13 +353,17 @@ function buildMonitorSnapshot(config) {
     randomEmoji: Boolean(config.randomEmoji),
     hasImage: Boolean(config.imageData || config.imageUrl),
     imageName: config.imageName || '',
-    accounts: (config.accounts || []).map((a) => ({
-      mode: a.mode || 'bot',
-      chatId: String(a.chatId || '').trim(),
-      delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 2),
-      lineCount: Array.isArray(a.messages) ? a.messages.length : 0,
-      messages: Array.isArray(a.messages) ? a.messages.join('\n') : '',
-    })),
+    accounts: (config.accounts || []).map((a) => {
+      const accTargets = normalizeAccountTargets(a);
+      return {
+        mode: a.mode || 'bot',
+        chatId: accTargets.join(', '),
+        targets: accTargets,
+        delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 2),
+        lineCount: Array.isArray(a.messages) ? a.messages.length : 0,
+        messages: Array.isArray(a.messages) ? a.messages.join('\n') : '',
+      };
+    }),
   };
 }
 
@@ -380,7 +394,7 @@ async function runJobLoop(job) {
   job.lastKeyCheck = Date.now();
   saveActiveJobs();
 
-  addJobLog(job, `Başlatıldı (Özel Chat ID & Bağımsız Süreler): ${accounts.length} Hesap, ${targets.length} Ortak Hedef`, 'info');
+  addJobLog(job, `Başlatıldı (Her Token Kendi Chat IDsine): ${accounts.length} Hesap`, 'info');
 
   const tgClients = new Map();
   if (platform === 'telegram') {
@@ -408,8 +422,8 @@ async function runJobLoop(job) {
   async function runAccountWorker(acc, accIdx) {
     if (!acc.messages || acc.messages.length === 0) return;
     const accDelay = Math.max(1, Number(acc.delaySec) || Number(delaySec) || 2);
-    const customChatId = String(acc.chatId || '').trim();
-    const accTargets = customChatId ? [customChatId] : targets;
+    const ownTargets = normalizeAccountTargets(acc);
+    const accTargets = ownTargets.length > 0 ? ownTargets : targets;
 
     if (!accTargets || accTargets.length === 0) {
       addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
@@ -418,7 +432,7 @@ async function runJobLoop(job) {
 
     addJobLog(
       job,
-      `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn, ${acc.messages.length} mesaj, hedef: ${customChatId ? 'Özel ' + customChatId : accTargets.length + ' ortak'})`,
+      `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn, ${acc.messages.length} mesaj, hedef: ${accTargets.join(', ')})`,
       'info'
     );
 
@@ -563,15 +577,19 @@ app.post('/start', (req, res) => {
 
   let normalizedAccounts = [];
   if (Array.isArray(accounts) && accounts.length > 0) {
-    normalizedAccounts = accounts.slice(0, MAX_ACCOUNTS).map((a) => ({
-      token: String(a.token || '').trim(),
-      mode: a.mode || mode || 'bot',
-      chatId: String(a.chatId || '').trim(),
-      delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
-      messages: Array.isArray(a.messages)
-        ? a.messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
-        : [],
-    })).filter((a) => a.token);
+    normalizedAccounts = accounts.slice(0, MAX_ACCOUNTS).map((a) => {
+      const accTargets = normalizeAccountTargets(a);
+      return {
+        token: String(a.token || '').trim(),
+        mode: a.mode || mode || 'bot',
+        chatId: accTargets.join(', '),
+        targets: accTargets,
+        delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
+        messages: Array.isArray(a.messages)
+          ? a.messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
+          : [],
+      };
+    }).filter((a) => a.token);
   } else if (Array.isArray(tokens) && tokens.length > 0) {
     const cleanMsgs = Array.isArray(messages)
       ? messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
@@ -580,6 +598,7 @@ app.post('/start', (req, res) => {
       token: String(t).trim(),
       mode: mode || 'bot',
       chatId: '',
+      targets: [],
       delaySec: Math.max(1, Number(delaySec) || 2),
       messages: cleanMsgs,
     })).filter((a) => a.token);
@@ -589,9 +608,9 @@ app.post('/start', (req, res) => {
     ? targets.map((t) => String(t).trim()).filter(Boolean).slice(0, MAX_TARGETS)
     : [];
 
-  const hasCustomChatId = normalizedAccounts.some((a) => a.chatId);
+  const hasCustomTargets = normalizedAccounts.some((a) => a.targets.length > 0);
 
-  if (!normalizedAccounts.length || (!normalizedTargets.length && !hasCustomChatId)) {
+  if (!normalizedAccounts.length || (!normalizedTargets.length && !hasCustomTargets)) {
     return res.status(400).json({ ok: false, error: 'Hesap/Token ve en az 1 hedef veya özel Chat ID gerekli.' });
   }
 
