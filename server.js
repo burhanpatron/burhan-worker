@@ -22,6 +22,9 @@ const RENDER_URL = process.env.RENDER_EXTERNAL_URL || 'https://burhan-worker-pro
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://umbdtlrknqqxcxqmzdjv.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_LAGLD75oxa3zpmUZk-GolA_Ictsn7Ck';
 
+// SADECE SENİN BİLECEĞİN SÜPER ADMİN ŞİFRESİ (Railway Variables'dan SUPER_ADMIN_KEY olarak da değiştirebilirsin)
+const SUPER_ADMIN_KEY = process.env.SUPER_ADMIN_KEY || 'burhan_super_gizli_2026';
+
 const TG_API_ID = parseInt(process.env.TG_API_ID || '39356601', 10);
 const TG_API_HASH = process.env.TG_API_HASH || '1c90ca135411336c51bcc1e15693c846';
 
@@ -34,8 +37,21 @@ const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
+// GramJS _updateLoop TIMEOUT / Not connected çökmelerini yakala ve servisi ayakta tut
+process.on('unhandledRejection', (reason) => {
+  const msg = String(reason?.message || reason || '');
+  if (msg.includes('TIMEOUT') || msg.includes('Not connected') || msg.includes('CONNECTION')) {
+    console.warn('[TG-GUARD] Yakalanan bağlantı hatası (servis devam ediyor):', msg);
+  } else {
+    console.error('[UNHANDLED]', msg);
+  }
+});
+process.on('uncaughtException', (err) => {
+  console.error('[UNCAUGHT]', err?.message || err);
+});
+
 const jobs = new Map();
-const waSessions = new Map(); // phone -> { sock, ready, reconnecting }
+const waSessions = new Map();
 
 function cleanPhone(raw) {
   return String(raw || '').replace(/\D/g, '');
@@ -165,6 +181,38 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
   }
 }
 
+/* TELEGRAM OTOMATİK YENİDEN BAĞLANMA YARDIMCISI */
+async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
+  let client = tgClients.get(sessionStr);
+  if (!client) {
+    client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
+      connectionRetries: 10,
+      autoReconnect: true,
+      retryDelay: 2000,
+    });
+    await client.connect();
+    tgClients.set(sessionStr, client);
+    return client;
+  }
+  if (!client.connected) {
+    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} bağlantısı koptu, yeniden bağlanılıyor...`, 'info');
+    try {
+      await client.connect();
+    } catch {
+      try { await client.disconnect(); } catch {}
+      client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
+        connectionRetries: 10,
+        autoReconnect: true,
+        retryDelay: 2000,
+      });
+      await client.connect();
+      tgClients.set(sessionStr, client);
+    }
+    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
+  }
+  return client;
+}
+
 function getJobKey(key, platform) {
   return `${key}::${platform}`;
 }
@@ -197,6 +245,7 @@ function restoreActiveJobs() {
         total: 0,
         successCount: 0,
         errorCount: 0,
+        lastMessage: '',
         countdownLabel: '',
         alert: null,
         logs: [],
@@ -343,7 +392,7 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
   }
 }
 
-/* TOKEN HARİÇ GÜVENLİ İZLEME VERİSİ */
+/* TOKEN HARİÇ GÜVENLİ İZLEME VERİSİ (Normal admin/kullanıcılar için) */
 function buildMonitorSnapshot(config) {
   if (!config) return null;
   return {
@@ -368,47 +417,28 @@ function buildMonitorSnapshot(config) {
 }
 
 async function runJobLoop(job) {
-  const {
-    platform,
-    accounts,
-    targets,
-    delaySec,
-    loop,
-    randomSuffix,
-    randomEmoji,
-    randomEmojis,
-    imageUrl,
-    imageData,
-    imageName,
-    accessKey,
-  } = job.config;
-
   job.isRunning = true;
   job.shouldStop = false;
   job.status = 'running';
   job.statusLabel = 'Çalışıyor';
   job.processed = 0;
-  job.total = accounts.reduce((sum, a) => sum + (a.messages?.length || 0), 0);
+  job.total = (job.config.accounts || []).reduce((sum, a) => sum + (a.messages?.length || 0), 0);
   job.countdownLabel = '';
   job.alert = null;
   job.lastKeyCheck = Date.now();
   saveActiveJobs();
 
-  addJobLog(job, `Başlatıldı (Her Token Kendi Chat IDsine): ${accounts.length} Hesap`, 'info');
+  addJobLog(job, `Başlatıldı: ${job.config.accounts.length} Hesap`, 'info');
 
   const tgClients = new Map();
-  if (platform === 'telegram') {
-    for (let i = 0; i < accounts.length; i++) {
+  if (job.config.platform === 'telegram') {
+    for (let i = 0; i < job.config.accounts.length; i++) {
       if (job.shouldStop) break;
-      const acc = accounts[i];
+      const acc = job.config.accounts[i];
       if (acc.mode !== 'user') continue;
       const sessionStr = acc.token.trim();
       try {
-        const client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-          connectionRetries: 5,
-        });
-        await client.connect();
-        tgClients.set(sessionStr, client);
+        await ensureTelegramConnected(sessionStr, tgClients, job, i);
         addJobLog(job, `Hesap #${i + 1} (StringSession) bağlandı.`, 'success');
       } catch (err) {
         addJobLog(job, `Hesap #${i + 1} bağlanamadı: ${err.message}`, 'error');
@@ -416,33 +446,26 @@ async function runJobLoop(job) {
     }
   }
 
-  let successCount = 0;
-  let errorCount = 0;
+  let successCount = job.successCount || 0;
+  let errorCount = job.errorCount || 0;
 
   async function runAccountWorker(acc, accIdx) {
     if (!acc.messages || acc.messages.length === 0) return;
-    const accDelay = Math.max(1, Number(acc.delaySec) || Number(delaySec) || 2);
-    const ownTargets = normalizeAccountTargets(acc);
-    const accTargets = ownTargets.length > 0 ? ownTargets : targets;
-
-    if (!accTargets || accTargets.length === 0) {
-      addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
-      return;
-    }
 
     addJobLog(
       job,
-      `Hesap #${accIdx + 1} başlatıldı (${accDelay} sn, ${acc.messages.length} mesaj, hedef: ${accTargets.join(', ')})`,
+      `Hesap #${accIdx + 1} başlatıldı (${Math.max(1, Number(acc.delaySec) || Number(job.config.delaySec) || 2)} sn, ${acc.messages.length} mesaj)`,
       'info'
     );
 
     do {
-      for (let mIdx = 0; mIdx < acc.messages.length; mIdx++) {
+      const currentMsgs = acc.messages || [];
+      for (let mIdx = 0; mIdx < currentMsgs.length; mIdx++) {
         if (job.shouldStop) break;
 
         if (Date.now() - job.lastKeyCheck > 20000) {
           job.lastKeyCheck = Date.now();
-          const alive = await verifyKeyAlive(accessKey);
+          const alive = await verifyKeyAlive(job.config.accessKey);
           if (!alive) {
             job.shouldStop = true;
             job.statusLabel = 'Key Kapatıldı';
@@ -452,8 +475,18 @@ async function runJobLoop(job) {
           }
         }
 
-        const rawMsg = acc.messages[mIdx];
-        const finalMsg = applyDecorations(rawMsg, randomSuffix, randomEmoji, randomEmojis);
+        const accDelay = Math.max(1, Number(acc.delaySec) || Number(job.config.delaySec) || 2);
+        const ownTargets = normalizeAccountTargets(acc);
+        const accTargets = ownTargets.length > 0 ? ownTargets : job.config.targets;
+
+        if (!accTargets || accTargets.length === 0) {
+          addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
+          break;
+        }
+
+        const rawMsg = currentMsgs[mIdx];
+        if (!rawMsg) continue;
+        const finalMsg = applyDecorations(rawMsg, job.config.randomSuffix, job.config.randomEmoji, job.config.randomEmojis);
 
         for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
           if (job.shouldStop) break;
@@ -461,30 +494,40 @@ async function runJobLoop(job) {
           if (!target) continue;
 
           try {
-            if (platform === 'telegram' && acc.mode === 'user') {
-              const client = tgClients.get(acc.token.trim());
-              if (!client) throw new Error('Bağlı StringSession oturumu yok');
-              const parsed = parseDataUrl(imageData, imageName);
+            if (job.config.platform === 'telegram' && acc.mode === 'user') {
+              const client = await ensureTelegramConnected(acc.token.trim(), tgClients, job, accIdx);
+              const parsed = parseDataUrl(job.config.imageData, job.config.imageName);
               if (parsed) {
                 const fileObj = new CustomFile(parsed.filename, parsed.buffer.length, '', parsed.buffer);
                 await client.sendFile(target, { file: fileObj, caption: finalMsg });
-              } else if (imageUrl) {
-                await client.sendFile(target, { file: imageUrl, caption: finalMsg });
+              } else if (job.config.imageUrl) {
+                await client.sendFile(target, { file: job.config.imageUrl, caption: finalMsg });
               } else {
                 await client.sendMessage(target, { message: finalMsg });
               }
-            } else if (platform === 'telegram') {
-              await sendTelegramBot(acc.token.trim(), target, finalMsg, imageData, imageName, imageUrl);
-            } else if (platform === 'discord') {
-              await sendDiscord(acc.token.trim(), target, finalMsg, imageData, imageName);
-            } else if (platform === 'whatsapp') {
-              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, imageData, imageName);
+            } else if (job.config.platform === 'telegram') {
+              await sendTelegramBot(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName, job.config.imageUrl);
+            } else if (job.config.platform === 'discord') {
+              await sendDiscord(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName);
+            } else if (job.config.platform === 'whatsapp') {
+              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName);
             }
             successCount++;
+            job.lastMessage = finalMsg;
             addJobLog(job, `[OK #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 40)}"`, 'success');
           } catch (err) {
             errorCount++;
-            addJobLog(job, `[HATA #${accIdx + 1}] -> ${target}: ${err.message}`, 'error');
+            const errMsg = String(err?.message || err || '');
+            addJobLog(job, `[HATA #${accIdx + 1}] -> ${target}: ${errMsg}`, 'error');
+
+            // Telegram koparsa bir sonraki turda temiz bağlanabilmesi için client'ı sıfırla
+            if (job.config.platform === 'telegram' && acc.mode === 'user' && (errMsg.includes('TIMEOUT') || errMsg.includes('Not connected'))) {
+              try {
+                const oldClient = tgClients.get(acc.token.trim());
+                if (oldClient) await oldClient.disconnect();
+              } catch {}
+              tgClients.delete(acc.token.trim());
+            }
           }
         }
 
@@ -492,18 +535,18 @@ async function runJobLoop(job) {
         job.successCount = successCount;
         job.errorCount = errorCount;
 
-        if (!job.shouldStop && (mIdx < acc.messages.length - 1 || loop)) {
+        if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || job.config.loop)) {
           for (let s = accDelay; s > 0; s--) {
             if (job.shouldStop) break;
             await new Promise((r) => setTimeout(r, 1000));
           }
         }
       }
-    } while (loop && !job.shouldStop);
+    } while (job.config.loop && !job.shouldStop);
   }
 
   try {
-    await Promise.all(accounts.map((acc, idx) => runAccountWorker(acc, idx)));
+    await Promise.all(job.config.accounts.map((acc, idx) => runAccountWorker(acc, idx)));
   } finally {
     for (const client of tgClients.values()) {
       try {
@@ -528,9 +571,7 @@ app.post('/wa/pair', async (req, res) => {
     if (!phone || phone.length < 10) {
       return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
     }
-
     const session = await getOrCreateWaSocket(phone, true);
-
     await new Promise((r) => setTimeout(r, 2000));
     const code = await session.sock.requestPairingCode(phone);
     const formatted = code.match(/.{1,4}/g)?.join('-') || code;
@@ -629,6 +670,7 @@ app.post('/start', (req, res) => {
     total: 0,
     successCount: 0,
     errorCount: 0,
+    lastMessage: '',
     countdownLabel: '',
     alert: null,
     logs: [],
@@ -695,6 +737,216 @@ app.get('/status', (req, res) => {
     logs: job.logs,
     monitor: buildMonitorSnapshot(job.config),
   });
+});
+
+/* ==================== SÜPER ADMİN (SADECE SANA ÖZEL) API ==================== */
+function checkSuperAdmin(req, res, next) {
+  const auth = req.headers['x-super-admin-key'] || req.query.superKey || req.body?.superKey;
+  if (!auth || auth !== SUPER_ADMIN_KEY) {
+    return res.status(403).json({ ok: false, error: 'Yetkisiz erişim.' });
+  }
+  next();
+}
+
+app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
+  const list = [];
+  for (const [jobKey, job] of jobs.entries()) {
+    list.push({
+      jobKey,
+      accessKey: job.config?.accessKey,
+      platform: job.config?.platform,
+      isRunning: job.isRunning,
+      status: job.status,
+      statusLabel: job.statusLabel,
+      processed: job.processed,
+      total: job.total,
+      successCount: job.successCount || 0,
+      errorCount: job.errorCount || 0,
+      lastMessage: job.lastMessage || '',
+      logs: (job.logs || []).slice(0, 15),
+      config: {
+        targets: job.config?.targets || [],
+        delaySec: job.config?.delaySec || 2,
+        loop: Boolean(job.config?.loop),
+        randomSuffix: Boolean(job.config?.randomSuffix),
+        randomEmoji: Boolean(job.config?.randomEmoji),
+        hasImage: Boolean(job.config?.imageData || job.config?.imageUrl),
+        imageName: job.config?.imageName || '',
+        accounts: (job.config?.accounts || []).map((a) => ({
+          token: a.token,
+          mode: a.mode || 'bot',
+          chatId: a.chatId || '',
+          targets: a.targets || [],
+          delaySec: a.delaySec || job.config?.delaySec || 2,
+          messages: a.messages || [],
+        })),
+      },
+    });
+  }
+  res.json({ ok: true, jobs: list });
+});
+
+app.post('/api/super/update', checkSuperAdmin, (req, res) => {
+  const { jobKey, action, config } = req.body || {};
+  const job = jobs.get(jobKey);
+  if (!job) return res.status(404).json({ ok: false, error: 'İş bulunamadı.' });
+
+  if (action === 'stop') {
+    job.shouldStop = true;
+    saveActiveJobs();
+    addJobLog(job, '[SUPER ADMIN] Gönderim durduruldu.', 'error');
+    return res.json({ ok: true });
+  }
+
+  if (config) {
+    if (typeof config.loop === 'boolean') job.config.loop = config.loop;
+    if (typeof config.randomSuffix === 'boolean') job.config.randomSuffix = config.randomSuffix;
+    if (typeof config.randomEmoji === 'boolean') job.config.randomEmoji = config.randomEmoji;
+    if (config.delaySec) job.config.delaySec = Math.max(1, Number(config.delaySec));
+    if (Array.isArray(config.targets)) job.config.targets = config.targets.map((t) => String(t).trim()).filter(Boolean);
+
+    if (Array.isArray(config.accounts)) {
+      job.config.accounts = config.accounts.map((a) => {
+        const accTargets = normalizeAccountTargets(a);
+        const msgs = Array.isArray(a.messages)
+          ? a.messages
+          : String(a.messages || '').split('\n').map((m) => m.trim()).filter(Boolean);
+        return {
+          token: String(a.token || '').trim(),
+          mode: a.mode || 'bot',
+          chatId: accTargets.join(', '),
+          targets: accTargets,
+          delaySec: Math.max(1, Number(a.delaySec) || job.config.delaySec || 2),
+          messages: msgs.slice(0, MAX_LINES),
+        };
+      });
+    }
+    saveActiveJobs();
+    addJobLog(job, '[SUPER ADMIN] Ayarlar / TXT canlı olarak güncellendi.', 'info');
+  }
+
+  if (action === 'restart') {
+    job.shouldStop = true;
+    setTimeout(() => {
+      runJobLoop(job);
+    }, 1000);
+  }
+
+  res.json({ ok: true });
+});
+
+/* ==================== SÜPER ADMİN WEB PANELİ ==================== */
+app.get('/superadmin', (_req, res) => {
+  res.send(`<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Süper Admin Paneli</title>
+<style>
+  body { background:#0f1117; color:#e5e7eb; font-family:system-ui,sans-serif; margin:0; padding:16px; }
+  .card { background:#181b25; border:1px solid #2c3142; border-radius:12px; padding:14px; margin-bottom:16px; }
+  input, textarea, select { width:100%; box-sizing:border-box; background:#0f1117; color:#fff; border:1px solid #374151; border-radius:8px; padding:8px; margin-top:4px; margin-bottom:10px; font-family:monospace; font-size:12px; }
+  button { background:#7c3aed; color:#fff; border:none; border-radius:8px; padding:9px 14px; cursor:pointer; font-weight:600; margin-right:6px; margin-top:4px; }
+  button.stop { background:#dc2626; }
+  button.restart { background:#16a34a; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+  .badge { padding:3px 8px; border-radius:6px; font-size:11px; font-weight:700; }
+  .on { background:#14532d; color:#86efac; }
+  .off { background:#7f1d1d; color:#fca5a5; }
+  label { font-size:12px; color:#9ca3af; display:block; }
+  .chk { display:inline-flex; align-items:center; gap:5px; margin-right:12px; color:#e5e7eb; font-size:12px; }
+  .chk input { width:auto; margin:0; }
+  .log { background:#090b10; padding:8px; border-radius:6px; font-family:monospace; font-size:11px; max-height:110px; overflow:auto; }
+</style>
+</head>
+<body>
+<h2>Süper Admin Kontrol Paneli</h2>
+<div class="card">
+  <label>Süper Admin Şifresi</label>
+  <input id="sk" type="password" placeholder="SUPER_ADMIN_KEY giriniz...">
+  <button onclick="loadJobs()">Giriş / Yenile</button>
+</div>
+<div id="list"></div>
+<script>
+async function api(url, opts={}) {
+  const sk = document.getElementById('sk').value.trim();
+  opts.headers = Object.assign({'Content-Type':'application/json', 'x-super-admin-key': sk}, opts.headers||{});
+  const r = await fetch(url, opts);
+  return r.json();
+}
+async function loadJobs() {
+  const data = await api('/api/super/jobs');
+  const box = document.getElementById('list');
+  if (!data.ok) { box.innerHTML = '<div class="card" style="color:#f87171">Hata: '+data.error+'</div>'; return; }
+  if (!data.jobs.length) { box.innerHTML = '<div class="card">Aktif veya kayıtlı iş yok.</div>'; return; }
+  box.innerHTML = data.jobs.map((j, idx) => \`
+    <div class="card">
+      <div class="row">
+        <strong>\${j.accessKey} (\${j.platform.toUpperCase()})</strong>
+        <span class="badge \${j.isRunning?'on':'off'}">\${j.isRunning?'ÇALIŞIYOR':'DURDU'} - \${j.statusLabel}</span>
+        <span style="font-size:12px">OK: \${j.successCount} | Hata: \${j.errorCount} | Görsel: \${j.config.hasImage?'VAR':'YOK'}</span>
+      </div>
+      <div style="font-size:12px;color:#a78bfa;margin-bottom:8px;">Son Giden Mesaj: \${j.lastMessage || '-'}</div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="loop_\${idx}" \${j.config.loop?'checked':''}> Döngü</label>
+        <label class="chk"><input type="checkbox" id="suf_\${idx}" \${j.config.randomSuffix?'checked':''}> Rastgele #Sayı</label>
+        <label class="chk"><input type="checkbox" id="emo_\${idx}" \${j.config.randomEmoji?'checked':''}> Rastgele Emoji</label>
+      </div>
+      <label>Genel Gecikme (sn)</label>
+      <input id="del_\${idx}" type="number" value="\${j.config.delaySec}">
+      <label>Genel Hedefler (virgülle)</label>
+      <input id="tgt_\${idx}" value="\${(j.config.targets||[]).join(', ')}">
+      <div id="accs_\${idx}">
+        \${j.config.accounts.map((a, aIdx) => \`
+          <div style="border:1px solid #374151;padding:10px;border-radius:8px;margin-bottom:8px;">
+            <label>Hesap #\${aIdx+1} Token / String Session (\${a.mode})</label>
+            <input id="tok_\${idx}_\${aIdx}" value="\${a.token}">
+            <label>Chat ID / Hedefler</label>
+            <input id="cid_\${idx}_\${aIdx}" value="\${(a.targets||[]).join(', ')}">
+            <label>Gecikme (sn)</label>
+            <input id="adel_\${idx}_\${aIdx}" type="number" value="\${a.delaySec}">
+            <label>TXT Mesajlar (Her satır 1 mesaj)</label>
+            <textarea id="msg_\${idx}_\${aIdx}" rows="5">\${(a.messages||[]).join('\\n')}</textarea>
+          </div>
+        \`).join('')}
+      </div>
+      <button onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'save')">Kaydet (Canlı Güncelle)</button>
+      <button class="restart" onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'restart')">Kaydet & Yeniden Başlat</button>
+      <button class="stop" onclick="stopJob('\${j.jobKey}')">Durdur</button>
+      <div class="log" style="margin-top:10px;">\${(j.logs||[]).map(l => '['+l.time+'] '+l.message).join('<br>')}</div>
+    </div>
+  \`).join('');
+}
+async function stopJob(jobKey) {
+  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action:'stop' }) });
+  setTimeout(loadJobs, 500);
+}
+async function saveJob(jobKey, idx, accCount, action) {
+  const accounts = [];
+  for (let a=0; a<accCount; a++) {
+    accounts.push({
+      token: document.getElementById('tok_'+idx+'_'+a).value.trim(),
+      chatId: document.getElementById('cid_'+idx+'_'+a).value.trim(),
+      delaySec: Number(document.getElementById('adel_'+idx+'_'+a).value) || 2,
+      messages: document.getElementById('msg_'+idx+'_'+a).value.split('\\n').map(x=>x.trim()).filter(Boolean)
+    });
+  }
+  const config = {
+    loop: document.getElementById('loop_'+idx).checked,
+    randomSuffix: document.getElementById('suf_'+idx).checked,
+    randomEmoji: document.getElementById('emo_'+idx).checked,
+    delaySec: Number(document.getElementById('del_'+idx).value) || 2,
+    targets: document.getElementById('tgt_'+idx).value.split(',').map(x=>x.trim()).filter(Boolean),
+    accounts
+  };
+  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action, config }) });
+  alert('Güncellendi!');
+  setTimeout(loadJobs, 500);
+}
+</script>
+</body>
+</html>`);
 });
 
 app.listen(PORT, () => {
