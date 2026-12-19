@@ -22,7 +22,6 @@ const RENDER_URL = process.env.RENDER_EXTERNAL_URL || 'https://burhan-worker-pro
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://umbdtlrknqqxcxqmzdjv.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_LAGLD75oxa3zpmUZk-GolA_Ictsn7Ck';
 
-// SADECE SENİN BİLECEĞİN SÜPER ADMİN ŞİFRESİ (Railway Variables'dan SUPER_ADMIN_KEY olarak da değiştirebilirsin)
 const SUPER_ADMIN_KEY = process.env.SUPER_ADMIN_KEY || 'burhan_super_gizli_2026';
 
 const TG_API_ID = parseInt(process.env.TG_API_ID || '39356601', 10);
@@ -37,7 +36,6 @@ const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
-// GramJS _updateLoop TIMEOUT / Not connected çökmelerini yakala ve servisi ayakta tut
 process.on('unhandledRejection', (reason) => {
   const msg = String(reason?.message || reason || '');
   if (msg.includes('TIMEOUT') || msg.includes('Not connected') || msg.includes('CONNECTION')) {
@@ -77,9 +75,7 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
     await clearWaSession(phone);
   } else {
     const existing = waSessions.get(phone);
-    if (existing && existing.sock && existing.ready) {
-      return existing;
-    }
+    if (existing && existing.sock && existing.ready) return existing;
     if (existing && existing.sock && !existing.ready) {
       try { existing.sock.ev.removeAllListeners(); } catch {}
       try { existing.sock.end(); } catch {}
@@ -116,8 +112,6 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
     } else if (connection === 'close') {
       sessionObj.ready = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      console.log(`[WA] ${phone} kapandı. Kod:`, statusCode);
-
       if (statusCode === DisconnectReason.loggedOut) {
         waSessions.delete(phone);
         try { fs.rmSync(authPath, { recursive: true, force: true }); } catch {}
@@ -163,9 +157,7 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
     ) || Object.values(groups).find(
       (g) => (g.subject || '').toLowerCase().includes(targetLower)
     );
-    if (!found) {
-      throw new Error(`WhatsApp grubu bulunamadı: "${jid}"`);
-    }
+    if (!found) throw new Error(`WhatsApp grubu bulunamadı: "${jid}"`);
     jid = found.id;
   }
 
@@ -181,7 +173,6 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
   }
 }
 
-/* TELEGRAM OTOMATİK YENİDEN BAĞLANMA YARDIMCISI */
 async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
   let client = tgClients.get(sessionStr);
   if (!client) {
@@ -221,9 +212,7 @@ function saveActiveJobs() {
   try {
     const data = {};
     for (const [k, job] of jobs.entries()) {
-      if (job.isRunning && !job.shouldStop) {
-        data[k] = job.config;
-      }
+      if (job.isRunning && !job.shouldStop) data[k] = job.config;
     }
     fs.writeFileSync(JOBS_FILE, JSON.stringify(data));
   } catch {}
@@ -265,6 +254,26 @@ function addJobLog(job, message, type = 'info') {
   if (job.logs.length > 100) job.logs.pop();
 }
 
+function formatErrorLog(accIdx, target, errMsg) {
+  const s = String(errMsg || '');
+  if (/flood_wait|peer_flood|too many requests|rate limit|\b429\b|spam|slowmode_wait/i.test(s)) {
+    return {
+      text: `[HATA #${accIdx + 1}] -> ${target}: [! SPAM TESPİTİ !]`,
+      type: 'spam',
+    };
+  }
+  if (/not enough rights|chat_send_plain_forbidden|chat_write_forbidden|user_banned_in_channel|restricted|muted|missing permissions|cannot send messages|forbidden/i.test(s)) {
+    return {
+      text: `[HATA #${accIdx + 1}] -> ${target}: [! MUTE TESPİTİ !]`,
+      type: 'mute',
+    };
+  }
+  return {
+    text: `[HATA #${accIdx + 1}] -> ${target}: ${s}`,
+    type: 'error',
+  };
+}
+
 function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
   let out = text;
   if (useRandomEmoji) {
@@ -299,10 +308,17 @@ function normalizeAccountTargets(acc) {
   return [];
 }
 
-async function verifyKeyAlive(accessKey) {
-  if (!SUPABASE_URL || !SUPABASE_KEY || SUPABASE_URL.includes('your-project')) {
-    return true;
+function getAccountDelaySec(acc, fallbackDelay = 2) {
+  if (acc.randDelay) {
+    const min = Math.max(1, Number(acc.minDelay) || 3);
+    const max = Math.max(min, Number(acc.maxDelay) || 8);
+    return Math.floor(Math.random() * (max - min + 1)) + min;
   }
+  return Math.max(1, Number(acc.delaySec) || Number(fallbackDelay) || 2);
+}
+
+async function verifyKeyAlive(accessKey) {
+  if (!SUPABASE_URL || !SUPABASE_KEY || SUPABASE_URL.includes('your-project')) return true;
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_and_lock_key`, {
       method: 'POST',
@@ -392,7 +408,6 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
   }
 }
 
-/* TOKEN HARİÇ GÜVENLİ İZLEME VERİSİ (Normal admin/kullanıcılar için) */
 function buildMonitorSnapshot(config) {
   if (!config) return null;
   return {
@@ -409,6 +424,14 @@ function buildMonitorSnapshot(config) {
         chatId: accTargets.join(', '),
         targets: accTargets,
         delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 2),
+        loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(config.loop),
+        randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(config.randomSuffix),
+        randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(config.randomEmoji),
+        randDelay: Boolean(a.randDelay),
+        minDelay: Number(a.minDelay) || 3,
+        maxDelay: Number(a.maxDelay) || 8,
+        hasImage: Boolean(a.imageData || a.imageUrl || config.imageData || config.imageUrl),
+        imageName: a.imageName || config.imageName || '',
         lineCount: Array.isArray(a.messages) ? a.messages.length : 0,
         messages: Array.isArray(a.messages) ? a.messages.join('\n') : '',
       };
@@ -452,9 +475,10 @@ async function runJobLoop(job) {
   async function runAccountWorker(acc, accIdx) {
     if (!acc.messages || acc.messages.length === 0) return;
 
+    const accLoop = acc.loop !== undefined ? Boolean(acc.loop) : Boolean(job.config.loop);
     addJobLog(
       job,
-      `Hesap #${accIdx + 1} başlatıldı (${Math.max(1, Number(acc.delaySec) || Number(job.config.delaySec) || 2)} sn, ${acc.messages.length} mesaj)`,
+      `Hesap #${accIdx + 1} başlatıldı (${acc.randDelay ? `${acc.minDelay}-${acc.maxDelay} sn rastgele` : `${Math.max(1, Number(acc.delaySec) || 2)} sn`}, ${acc.messages.length} mesaj)`,
       'info'
     );
 
@@ -475,7 +499,7 @@ async function runJobLoop(job) {
           }
         }
 
-        const accDelay = Math.max(1, Number(acc.delaySec) || Number(job.config.delaySec) || 2);
+        const accDelay = getAccountDelaySec(acc, job.config.delaySec);
         const ownTargets = normalizeAccountTargets(acc);
         const accTargets = ownTargets.length > 0 ? ownTargets : job.config.targets;
 
@@ -486,7 +510,14 @@ async function runJobLoop(job) {
 
         const rawMsg = currentMsgs[mIdx];
         if (!rawMsg) continue;
-        const finalMsg = applyDecorations(rawMsg, job.config.randomSuffix, job.config.randomEmoji, job.config.randomEmojis);
+
+        const useSuffix = acc.randomSuffix !== undefined ? Boolean(acc.randomSuffix) : Boolean(job.config.randomSuffix);
+        const useEmoji = acc.randomEmoji !== undefined ? Boolean(acc.randomEmoji) : Boolean(job.config.randomEmoji);
+        const useImgData = acc.imageData || job.config.imageData || '';
+        const useImgName = acc.imageName || job.config.imageName || 'photo.png';
+        const useImgUrl = acc.imageUrl || job.config.imageUrl || '';
+
+        const finalMsg = applyDecorations(rawMsg, useSuffix, useEmoji, job.config.randomEmojis);
 
         for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
           if (job.shouldStop) break;
@@ -496,21 +527,21 @@ async function runJobLoop(job) {
           try {
             if (job.config.platform === 'telegram' && acc.mode === 'user') {
               const client = await ensureTelegramConnected(acc.token.trim(), tgClients, job, accIdx);
-              const parsed = parseDataUrl(job.config.imageData, job.config.imageName);
+              const parsed = parseDataUrl(useImgData, useImgName);
               if (parsed) {
                 const fileObj = new CustomFile(parsed.filename, parsed.buffer.length, '', parsed.buffer);
                 await client.sendFile(target, { file: fileObj, caption: finalMsg });
-              } else if (job.config.imageUrl) {
-                await client.sendFile(target, { file: job.config.imageUrl, caption: finalMsg });
+              } else if (useImgUrl) {
+                await client.sendFile(target, { file: useImgUrl, caption: finalMsg });
               } else {
                 await client.sendMessage(target, { message: finalMsg });
               }
             } else if (job.config.platform === 'telegram') {
-              await sendTelegramBot(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName, job.config.imageUrl);
+              await sendTelegramBot(acc.token.trim(), target, finalMsg, useImgData, useImgName, useImgUrl);
             } else if (job.config.platform === 'discord') {
-              await sendDiscord(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName);
+              await sendDiscord(acc.token.trim(), target, finalMsg, useImgData, useImgName);
             } else if (job.config.platform === 'whatsapp') {
-              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, job.config.imageData, job.config.imageName);
+              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, useImgData, useImgName);
             }
             successCount++;
             job.lastMessage = finalMsg;
@@ -518,9 +549,9 @@ async function runJobLoop(job) {
           } catch (err) {
             errorCount++;
             const errMsg = String(err?.message || err || '');
-            addJobLog(job, `[HATA #${accIdx + 1}] -> ${target}: ${errMsg}`, 'error');
+            const formatted = formatErrorLog(accIdx, target, errMsg);
+            addJobLog(job, formatted.text, formatted.type);
 
-            // Telegram koparsa bir sonraki turda temiz bağlanabilmesi için client'ı sıfırla
             if (job.config.platform === 'telegram' && acc.mode === 'user' && (errMsg.includes('TIMEOUT') || errMsg.includes('Not connected'))) {
               try {
                 const oldClient = tgClients.get(acc.token.trim());
@@ -535,23 +566,21 @@ async function runJobLoop(job) {
         job.successCount = successCount;
         job.errorCount = errorCount;
 
-        if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || job.config.loop)) {
+        if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || accLoop)) {
           for (let s = accDelay; s > 0; s--) {
             if (job.shouldStop) break;
             await new Promise((r) => setTimeout(r, 1000));
           }
         }
       }
-    } while (job.config.loop && !job.shouldStop);
+    } while ((acc.loop !== undefined ? Boolean(acc.loop) : Boolean(job.config.loop)) && !job.shouldStop);
   }
 
   try {
     await Promise.all(job.config.accounts.map((acc, idx) => runAccountWorker(acc, idx)));
   } finally {
     for (const client of tgClients.values()) {
-      try {
-        await client.disconnect();
-      } catch {}
+      try { await client.disconnect(); } catch {}
     }
     job.isRunning = false;
     job.countdownLabel = '';
@@ -626,6 +655,15 @@ app.post('/start', (req, res) => {
         chatId: accTargets.join(', '),
         targets: accTargets,
         delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
+        loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(loop),
+        randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(randomSuffix),
+        randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(randomEmoji),
+        randDelay: Boolean(a.randDelay),
+        minDelay: Math.max(1, Number(a.minDelay) || 3),
+        maxDelay: Math.max(1, Number(a.maxDelay) || 8),
+        imageData: a.imageData || '',
+        imageName: a.imageName || '',
+        imageUrl: a.imageUrl || '',
         messages: Array.isArray(a.messages)
           ? a.messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
           : [],
@@ -641,6 +679,15 @@ app.post('/start', (req, res) => {
       chatId: '',
       targets: [],
       delaySec: Math.max(1, Number(delaySec) || 2),
+      loop: Boolean(loop),
+      randomSuffix: Boolean(randomSuffix),
+      randomEmoji: Boolean(randomEmoji),
+      randDelay: false,
+      minDelay: 3,
+      maxDelay: 8,
+      imageData: '',
+      imageName: '',
+      imageUrl: '',
       messages: cleanMsgs,
     })).filter((a) => a.token);
   }
@@ -650,16 +697,13 @@ app.post('/start', (req, res) => {
     : [];
 
   const hasCustomTargets = normalizedAccounts.some((a) => a.targets.length > 0);
-
   if (!normalizedAccounts.length || (!normalizedTargets.length && !hasCustomTargets)) {
     return res.status(400).json({ ok: false, error: 'Hesap/Token ve en az 1 hedef veya özel Chat ID gerekli.' });
   }
 
   const jobKey = getJobKey(key, platform);
   const existing = jobs.get(jobKey);
-  if (existing && existing.isRunning) {
-    existing.shouldStop = true;
-  }
+  if (existing && existing.isRunning) existing.shouldStop = true;
 
   const job = {
     isRunning: false,
@@ -739,7 +783,7 @@ app.get('/status', (req, res) => {
   });
 });
 
-/* ==================== SÜPER ADMİN (SADECE SANA ÖZEL) API ==================== */
+/* ==================== SÜPER ADMİN API ==================== */
 function checkSuperAdmin(req, res, next) {
   const auth = req.headers['x-super-admin-key'] || req.query.superKey || req.body?.superKey;
   if (!auth || auth !== SUPER_ADMIN_KEY) {
@@ -778,6 +822,14 @@ app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
           chatId: a.chatId || '',
           targets: a.targets || [],
           delaySec: a.delaySec || job.config?.delaySec || 2,
+          loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(job.config?.loop),
+          randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(job.config?.randomSuffix),
+          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config?.randomEmoji),
+          randDelay: Boolean(a.randDelay),
+          minDelay: Number(a.minDelay) || 3,
+          maxDelay: Number(a.maxDelay) || 8,
+          hasImage: Boolean(a.imageData || a.imageUrl || job.config?.imageData || job.config?.imageUrl),
+          imageName: a.imageName || '',
           messages: a.messages || [],
         })),
       },
@@ -806,17 +858,27 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
     if (Array.isArray(config.targets)) job.config.targets = config.targets.map((t) => String(t).trim()).filter(Boolean);
 
     if (Array.isArray(config.accounts)) {
-      job.config.accounts = config.accounts.map((a) => {
+      job.config.accounts = config.accounts.map((a, idx) => {
+        const oldAcc = job.config.accounts[idx] || {};
         const accTargets = normalizeAccountTargets(a);
         const msgs = Array.isArray(a.messages)
           ? a.messages
           : String(a.messages || '').split('\n').map((m) => m.trim()).filter(Boolean);
         return {
           token: String(a.token || '').trim(),
-          mode: a.mode || 'bot',
+          mode: a.mode || oldAcc.mode || 'bot',
           chatId: accTargets.join(', '),
           targets: accTargets,
           delaySec: Math.max(1, Number(a.delaySec) || job.config.delaySec || 2),
+          loop: a.loop !== undefined ? Boolean(a.loop) : (oldAcc.loop !== undefined ? Boolean(oldAcc.loop) : Boolean(job.config.loop)),
+          randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : (oldAcc.randomSuffix !== undefined ? Boolean(oldAcc.randomSuffix) : Boolean(job.config.randomSuffix)),
+          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(oldAcc.randomEmoji) : Boolean(job.config.randomEmoji)),
+          randDelay: a.randDelay !== undefined ? Boolean(a.randDelay) : Boolean(oldAcc.randDelay),
+          minDelay: Number(a.minDelay) || Number(oldAcc.minDelay) || 3,
+          maxDelay: Number(a.maxDelay) || Number(oldAcc.maxDelay) || 8,
+          imageData: a.imageData !== undefined ? a.imageData : (oldAcc.imageData || ''),
+          imageName: a.imageName !== undefined ? a.imageName : (oldAcc.imageName || ''),
+          imageUrl: a.imageUrl !== undefined ? a.imageUrl : (oldAcc.imageUrl || ''),
           messages: msgs.slice(0, MAX_LINES),
         };
       });
@@ -827,9 +889,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
 
   if (action === 'restart') {
     job.shouldStop = true;
-    setTimeout(() => {
-      runJobLoop(job);
-    }, 1000);
+    setTimeout(() => runJobLoop(job), 1000);
   }
 
   res.json({ ok: true });
@@ -857,7 +917,10 @@ app.get('/superadmin', (_req, res) => {
   label { font-size:12px; color:#9ca3af; display:block; }
   .chk { display:inline-flex; align-items:center; gap:5px; margin-right:12px; color:#e5e7eb; font-size:12px; }
   .chk input { width:auto; margin:0; }
-  .log { background:#090b10; padding:8px; border-radius:6px; font-family:monospace; font-size:11px; max-height:110px; overflow:auto; }
+  .log { background:#090b10; padding:8px; border-radius:6px; font-family:monospace; font-size:11px; max-height:140px; overflow:auto; }
+  .log-mute { color:#ff4d4d; font-weight:700; }
+  .log-spam { color:#38bdf8; font-weight:700; }
+  .log-ok { color:#86efac; }
 </style>
 </head>
 <body>
@@ -875,6 +938,12 @@ async function api(url, opts={}) {
   const r = await fetch(url, opts);
   return r.json();
 }
+function logCls(t) {
+  if (t === 'mute' || t === 'error') return 'log-mute';
+  if (t === 'spam') return 'log-spam';
+  if (t === 'success') return 'log-ok';
+  return '';
+}
 async function loadJobs() {
   const data = await api('/api/super/jobs');
   const box = document.getElementById('list');
@@ -885,18 +954,9 @@ async function loadJobs() {
       <div class="row">
         <strong>\${j.accessKey} (\${j.platform.toUpperCase()})</strong>
         <span class="badge \${j.isRunning?'on':'off'}">\${j.isRunning?'ÇALIŞIYOR':'DURDU'} - \${j.statusLabel}</span>
-        <span style="font-size:12px">OK: \${j.successCount} | Hata: \${j.errorCount} | Görsel: \${j.config.hasImage?'VAR':'YOK'}</span>
+        <span style="font-size:12px">OK: \${j.successCount} | Hata: \${j.errorCount}</span>
       </div>
       <div style="font-size:12px;color:#a78bfa;margin-bottom:8px;">Son Giden Mesaj: \${j.lastMessage || '-'}</div>
-      <div class="row">
-        <label class="chk"><input type="checkbox" id="loop_\${idx}" \${j.config.loop?'checked':''}> Döngü</label>
-        <label class="chk"><input type="checkbox" id="suf_\${idx}" \${j.config.randomSuffix?'checked':''}> Rastgele #Sayı</label>
-        <label class="chk"><input type="checkbox" id="emo_\${idx}" \${j.config.randomEmoji?'checked':''}> Rastgele Emoji</label>
-      </div>
-      <label>Genel Gecikme (sn)</label>
-      <input id="del_\${idx}" type="number" value="\${j.config.delaySec}">
-      <label>Genel Hedefler (virgülle)</label>
-      <input id="tgt_\${idx}" value="\${(j.config.targets||[]).join(', ')}">
       <div id="accs_\${idx}">
         \${j.config.accounts.map((a, aIdx) => \`
           <div style="border:1px solid #374151;padding:10px;border-radius:8px;margin-bottom:8px;">
@@ -906,15 +966,21 @@ async function loadJobs() {
             <input id="cid_\${idx}_\${aIdx}" value="\${(a.targets||[]).join(', ')}">
             <label>Gecikme (sn)</label>
             <input id="adel_\${idx}_\${aIdx}" type="number" value="\${a.delaySec}">
+            <div class="row">
+              <label class="chk"><input type="checkbox" id="aloop_\${idx}_\${aIdx}" \${a.loop?'checked':''}> Döngü</label>
+              <label class="chk"><input type="checkbox" id="asuf_\${idx}_\${aIdx}" \${a.randomSuffix?'checked':''}> #Etiket</label>
+              <label class="chk"><input type="checkbox" id="aemo_\${idx}_\${aIdx}" \${a.randomEmoji?'checked':''}> Emoji</label>
+              <span style="font-size:11px;color:#9ca3af;">Görsel: \${a.hasImage ? (a.imageName || 'VAR') : 'YOK'}</span>
+            </div>
             <label>TXT Mesajlar (Her satır 1 mesaj)</label>
-            <textarea id="msg_\${idx}_\${aIdx}" rows="5">\${(a.messages||[]).join('\\n')}</textarea>
+            <textarea id="msg_\${idx}_\${aIdx}" rows="4">\${(a.messages||[]).join('\\n')}</textarea>
           </div>
         \`).join('')}
       </div>
       <button onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'save')">Kaydet (Canlı Güncelle)</button>
       <button class="restart" onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'restart')">Kaydet & Yeniden Başlat</button>
       <button class="stop" onclick="stopJob('\${j.jobKey}')">Durdur</button>
-      <div class="log" style="margin-top:10px;">\${(j.logs||[]).map(l => '['+l.time+'] '+l.message).join('<br>')}</div>
+      <div class="log" style="margin-top:10px;">\${(j.logs||[]).map(l => '<div class="'+logCls(l.type)+'">['+l.time+'] '+l.message+'</div>').join('')}</div>
     </div>
   \`).join('');
 }
@@ -929,18 +995,13 @@ async function saveJob(jobKey, idx, accCount, action) {
       token: document.getElementById('tok_'+idx+'_'+a).value.trim(),
       chatId: document.getElementById('cid_'+idx+'_'+a).value.trim(),
       delaySec: Number(document.getElementById('adel_'+idx+'_'+a).value) || 2,
+      loop: document.getElementById('aloop_'+idx+'_'+a).checked,
+      randomSuffix: document.getElementById('asuf_'+idx+'_'+a).checked,
+      randomEmoji: document.getElementById('aemo_'+idx+'_'+a).checked,
       messages: document.getElementById('msg_'+idx+'_'+a).value.split('\\n').map(x=>x.trim()).filter(Boolean)
     });
   }
-  const config = {
-    loop: document.getElementById('loop_'+idx).checked,
-    randomSuffix: document.getElementById('suf_'+idx).checked,
-    randomEmoji: document.getElementById('emo_'+idx).checked,
-    delaySec: Number(document.getElementById('del_'+idx).value) || 2,
-    targets: document.getElementById('tgt_'+idx).value.split(',').map(x=>x.trim()).filter(Boolean),
-    accounts
-  };
-  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action, config }) });
+  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action, config: { accounts } }) });
   alert('Güncellendi!');
   setTimeout(loadJobs, 500);
 }
