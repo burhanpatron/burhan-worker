@@ -79,6 +79,7 @@ process.on('uncaughtException', (err) => {
 });
 
 const jobs = new Map();
+const revokedKeys = new Set();
 const waSessions = new Map();
 const waLocks = new Map();
 
@@ -383,7 +384,10 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
 }
 
 async function verifyKeyAlive(accessKey) {
+  if (!accessKey) return false;
+  if (revokedKeys.has(accessKey)) return false;
   if (!SUPABASE_URL || !SUPABASE_KEY) return true;
+
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_and_lock_key`, {
       method: 'POST',
@@ -394,14 +398,46 @@ async function verifyKeyAlive(accessKey) {
       },
       body: JSON.stringify({ input_key: accessKey }),
     });
+
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      return false;
+    }
     if (!res.ok) return true;
+
     const data = await res.json();
     if (typeof data === 'boolean') return data;
-    if (data && typeof data.valid === 'boolean') return data.valid;
+    if (data && typeof data === 'object') {
+      if (data.valid === false || data.active === false || data.revoked === true || data.is_active === false) {
+        return false;
+      }
+      if (typeof data.valid === 'boolean') return data.valid;
+      if (typeof data.active === 'boolean') return data.active;
+    }
     return true;
   } catch {
     return true;
   }
+}
+
+function stopJobsByAccessKey(accessKey, reason = 'Key silindiği için iş durduruldu.') {
+  if (!accessKey) return 0;
+  revokedKeys.add(accessKey);
+  let stoppedCount = 0;
+
+  for (const [jobKey, job] of jobs.entries()) {
+    if (job?.config?.accessKey === accessKey) {
+      job.shouldStop = true;
+      job.isRunning = false;
+      job.status = 'stopped';
+      job.statusLabel = 'Key Kapatıldı';
+      job.alert = { message: reason };
+      addJobLog(job, reason, 'error');
+      jobs.delete(jobKey);
+      stoppedCount++;
+    }
+  }
+  saveActiveJobs();
+  return stoppedCount;
 }
 
 async function sendTelegramBot(token, chatId, text, imageData, imageName, imageUrl) {
@@ -486,7 +522,7 @@ function saveActiveJobs() {
     try {
       const data = {};
       for (const [k, job] of jobs.entries()) {
-        if (job.isRunning && !job.shouldStop) {
+        if (job.isRunning && !job.shouldStop && !revokedKeys.has(job.config?.accessKey)) {
           data[k] = sanitizeConfigForDisk(job.config);
         }
       }
@@ -502,6 +538,7 @@ function restoreActiveJobs() {
     const saved = JSON.parse(raw || '{}');
     for (const [jobKey, config] of Object.entries(saved)) {
       if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
+      if (revokedKeys.has(config.accessKey)) continue;
       const job = {
         isRunning: false,
         shouldStop: false,
@@ -515,7 +552,7 @@ function restoreActiveJobs() {
         countdownLabel: '',
         alert: null,
         logs: [],
-        lastKeyCheck: Date.now(),
+        lastKeyCheck: 0,
         config,
       };
       jobs.set(jobKey, job);
@@ -557,6 +594,18 @@ function buildMonitorSnapshot(config) {
 }
 
 async function runJobLoop(job) {
+  const aliveOnStart = await verifyKeyAlive(job.config.accessKey);
+  if (!aliveOnStart) {
+    job.isRunning = false;
+    job.shouldStop = true;
+    job.status = 'stopped';
+    job.statusLabel = 'Key Kapatıldı';
+    job.alert = { message: 'Key geçersiz veya silinmiş, başlatılmadı.' };
+    addJobLog(job, 'Key geçersiz veya silinmiş, başlatılmadı.', 'error');
+    saveActiveJobs();
+    return;
+  }
+
   job.isRunning = true;
   job.shouldStop = false;
   job.status = 'running';
@@ -573,7 +622,7 @@ async function runJobLoop(job) {
   const tgClients = new Map();
   if (job.config.platform === 'telegram') {
     for (let i = 0; i < job.config.accounts.length; i++) {
-      if (job.shouldStop) break;
+      if (job.shouldStop || revokedKeys.has(job.config.accessKey)) break;
       const acc = job.config.accounts[i];
       if (acc.mode !== 'user') continue;
       try {
@@ -617,9 +666,12 @@ async function runJobLoop(job) {
     do {
       const currentMsgs = acc.messages || [];
       for (let mIdx = 0; mIdx < currentMsgs.length; mIdx++) {
-        if (job.shouldStop) break;
+        if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+          job.shouldStop = true;
+          break;
+        }
 
-        if (Date.now() - job.lastKeyCheck > 20000) {
+        if (Date.now() - job.lastKeyCheck > 5000) {
           job.lastKeyCheck = Date.now();
           const alive = await verifyKeyAlive(job.config.accessKey);
           if (!alive) {
@@ -648,7 +700,10 @@ async function runJobLoop(job) {
         const finalMsg = applyDecorations(rawMsg, useSuffix, useEmoji, job.config.randomEmojis);
 
         for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
-          if (job.shouldStop) break;
+          if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+            job.shouldStop = true;
+            break;
+          }
           const target = accTargets[tIdx].trim();
           if (!target) continue;
 
@@ -695,7 +750,10 @@ async function runJobLoop(job) {
 
         if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || accLoop)) {
           for (let s = accDelay; s > 0; s--) {
-            if (job.shouldStop) break;
+            if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+              job.shouldStop = true;
+              break;
+            }
             await new Promise((r) => setTimeout(r, 1000));
           }
         }
@@ -750,7 +808,7 @@ app.get('/ping', (_req, res) => {
   res.json({ ok: true, gramjs: true, baileys: true, time: new Date().toISOString() });
 });
 
-app.post('/start', (req, res) => {
+app.post('/start', async (req, res) => {
   const {
     key,
     platform = 'telegram',
@@ -770,6 +828,12 @@ app.post('/start', (req, res) => {
   } = req.body || {};
 
   if (!key) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
+  revokedKeys.delete(key);
+
+  const isAlive = await verifyKeyAlive(key);
+  if (!isAlive) {
+    return res.status(403).json({ ok: false, error: 'Key geçersiz veya pasif.' });
+  }
 
   const platformLimit = getPlatformMaxAccounts(platform, accounts, mode);
   const incomingCount = Array.isArray(accounts) && accounts.length > 0
@@ -926,9 +990,34 @@ function checkSuperAdmin(req, res, next) {
   next();
 }
 
+app.post('/api/super/revoke-key', checkSuperAdmin, (req, res) => {
+  const key = String(req.body?.key || '').trim();
+  if (!key) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
+  const stoppedCount = stopJobsByAccessKey(key, 'Süper Admin keyi sildi, bot durduruldu.');
+  res.json({ ok: true, revokedKey: key, stoppedCount });
+});
+
 app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
   const list = [];
   for (const [jobKey, job] of jobs.entries()) {
+    const accounts = (job.config?.accounts || []).map((a) => ({
+      token: a.token,
+      stringSession: a.mode === 'user' ? a.token : '',
+      mode: a.mode || 'bot',
+      chatId: a.chatId || '',
+      targets: a.targets || [],
+      delaySec: a.delaySec || job.config?.delaySec || 2,
+      loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(job.config?.loop),
+      randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(job.config?.randomSuffix),
+      randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config?.randomEmoji),
+      randDelay: Boolean(a.randDelay),
+      minDelay: Number(a.minDelay) || 3,
+      maxDelay: Number(a.maxDelay) || 8,
+      hasImage: Boolean(a.imageData || a.imageUrl || job.config?.imageData || job.config?.imageUrl),
+      imageName: a.imageName || '',
+      messages: a.messages || [],
+    }));
+
     list.push({
       jobKey,
       accessKey: job.config?.accessKey,
@@ -942,6 +1031,12 @@ app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
       errorCount: job.errorCount || 0,
       lastMessage: job.lastMessage || '',
       logs: (job.logs || []).slice(0, 15),
+      features: {
+        randomSuffix: Boolean(job.config?.randomSuffix),
+        randomEmoji: Boolean(job.config?.randomEmoji),
+        hasImage: Boolean(job.config?.imageData || job.config?.imageUrl),
+        antiBan: accounts.some((a) => a.randDelay),
+      },
       config: {
         targets: job.config?.targets || [],
         delaySec: job.config?.delaySec || 2,
@@ -950,22 +1045,7 @@ app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
         randomEmoji: Boolean(job.config?.randomEmoji),
         hasImage: Boolean(job.config?.imageData || job.config?.imageUrl),
         imageName: job.config?.imageName || '',
-        accounts: (job.config?.accounts || []).map((a) => ({
-          token: a.token,
-          mode: a.mode || 'bot',
-          chatId: a.chatId || '',
-          targets: a.targets || [],
-          delaySec: a.delaySec || job.config?.delaySec || 2,
-          loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(job.config?.loop),
-          randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(job.config?.randomSuffix),
-          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config?.randomEmoji),
-          randDelay: Boolean(a.randDelay),
-          minDelay: Number(a.minDelay) || 3,
-          maxDelay: Number(a.maxDelay) || 8,
-          hasImage: Boolean(a.imageData || a.imageUrl || job.config?.imageData || job.config?.imageUrl),
-          imageName: a.imageName || '',
-          messages: a.messages || [],
-        })),
+        accounts,
       },
     });
   }
@@ -1006,7 +1086,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
           delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || job.config.delaySec || 2)),
           loop: a.loop !== undefined ? Boolean(a.loop) : (oldAcc.loop !== undefined ? Boolean(oldAcc.loop) : Boolean(job.config.loop)),
           randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : (oldAcc.randomSuffix !== undefined ? Boolean(oldAcc.randomSuffix) : Boolean(job.config.randomSuffix)),
-          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config.randomEmoji)),
+          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(oldAcc.randomEmoji) : Boolean(job.config.randomEmoji)),
           randDelay: a.randDelay !== undefined ? Boolean(a.randDelay) : Boolean(oldAcc.randDelay),
           minDelay: Number(a.minDelay) || Number(oldAcc.minDelay) || 3,
           maxDelay: Number(a.maxDelay) || Number(oldAcc.maxDelay) || 8,
@@ -1034,5 +1114,5 @@ app.listen(PORT, () => {
   restoreActiveJobs();
   setInterval(() => {
     fetch(`${WORKER_SELF_URL}/ping`).catch(() => {});
-  }, 10 * 60 * 1000);
+  }, 60 * 1000);
 });
