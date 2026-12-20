@@ -28,6 +28,13 @@ const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_LAGLD75oxa3zpmU
 
 const SUPER_ADMIN_KEY = process.env.SUPER_ADMIN_KEY || 'burhan_super_gizli_2026';
 
+const OWNER_KEY = 'BT-BURHAN7X9Q2M4W8Z1K';
+const ADMIN_KEYS = ['BT-ADMINKAGAN810372W1Z0', 'BT-ADMINKAGAN2930W0Z1'];
+
+function isPrivilegedKey(k) {
+  return k === OWNER_KEY || ADMIN_KEYS.includes(k);
+}
+
 const TG_API_ID = parseInt(process.env.TG_API_ID || '39356601', 10);
 const TG_API_HASH = process.env.TG_API_HASH || '1c90ca135411336c51bcc1e15693c846';
 
@@ -384,8 +391,10 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
 }
 
 async function verifyKeyAlive(accessKey) {
-  if (!accessKey) return false;
-  if (revokedKeys.has(accessKey)) return false;
+  const normalized = String(accessKey || '').trim().toUpperCase();
+  if (!normalized) return false;
+  if (isPrivilegedKey(normalized)) return true;
+  if (revokedKeys.has(normalized)) return false;
   if (!SUPABASE_URL || !SUPABASE_KEY) return true;
 
   try {
@@ -396,7 +405,7 @@ async function verifyKeyAlive(accessKey) {
         apikey: SUPABASE_KEY,
         Authorization: `Bearer ${SUPABASE_KEY}`,
       },
-      body: JSON.stringify({ input_key: accessKey }),
+      body: JSON.stringify({ input_key: normalized }),
     });
 
     if (res.status === 401 || res.status === 403 || res.status === 404) {
@@ -420,12 +429,14 @@ async function verifyKeyAlive(accessKey) {
 }
 
 function stopJobsByAccessKey(accessKey, reason = 'Key silindiği için iş durduruldu.') {
-  if (!accessKey) return 0;
-  revokedKeys.add(accessKey);
+  const normalized = String(accessKey || '').trim().toUpperCase();
+  if (!normalized || isPrivilegedKey(normalized)) return 0;
+  revokedKeys.add(normalized);
   let stoppedCount = 0;
 
   for (const [jobKey, job] of jobs.entries()) {
-    if (job?.config?.accessKey === accessKey) {
+    const jobKeyOwner = String(job?.config?.accessKey || '').trim().toUpperCase();
+    if (jobKeyOwner === normalized) {
       job.shouldStop = true;
       job.isRunning = false;
       job.status = 'stopped';
@@ -522,7 +533,8 @@ function saveActiveJobs() {
     try {
       const data = {};
       for (const [k, job] of jobs.entries()) {
-        if (job.isRunning && !job.shouldStop && !revokedKeys.has(job.config?.accessKey)) {
+        const keyOwner = String(job.config?.accessKey || '').trim().toUpperCase();
+        if (job.isRunning && !job.shouldStop && (isPrivilegedKey(keyOwner) || !revokedKeys.has(keyOwner))) {
           data[k] = sanitizeConfigForDisk(job.config);
         }
       }
@@ -538,7 +550,8 @@ function restoreActiveJobs() {
     const saved = JSON.parse(raw || '{}');
     for (const [jobKey, config] of Object.entries(saved)) {
       if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
-      if (revokedKeys.has(config.accessKey)) continue;
+      const keyOwner = String(config.accessKey || '').trim().toUpperCase();
+      if (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner)) continue;
       const job = {
         isRunning: false,
         shouldStop: false,
@@ -594,7 +607,8 @@ function buildMonitorSnapshot(config) {
 }
 
 async function runJobLoop(job) {
-  const aliveOnStart = await verifyKeyAlive(job.config.accessKey);
+  const keyOwner = String(job.config.accessKey || '').trim().toUpperCase();
+  const aliveOnStart = await verifyKeyAlive(keyOwner);
   if (!aliveOnStart) {
     job.isRunning = false;
     job.shouldStop = true;
@@ -622,7 +636,7 @@ async function runJobLoop(job) {
   const tgClients = new Map();
   if (job.config.platform === 'telegram') {
     for (let i = 0; i < job.config.accounts.length; i++) {
-      if (job.shouldStop || revokedKeys.has(job.config.accessKey)) break;
+      if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) break;
       const acc = job.config.accounts[i];
       if (acc.mode !== 'user') continue;
       try {
@@ -666,14 +680,14 @@ async function runJobLoop(job) {
     do {
       const currentMsgs = acc.messages || [];
       for (let mIdx = 0; mIdx < currentMsgs.length; mIdx++) {
-        if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+        if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) {
           job.shouldStop = true;
           break;
         }
 
         if (Date.now() - job.lastKeyCheck > 5000) {
           job.lastKeyCheck = Date.now();
-          const alive = await verifyKeyAlive(job.config.accessKey);
+          const alive = await verifyKeyAlive(keyOwner);
           if (!alive) {
             job.shouldStop = true;
             job.statusLabel = 'Key Kapatıldı';
@@ -700,7 +714,7 @@ async function runJobLoop(job) {
         const finalMsg = applyDecorations(rawMsg, useSuffix, useEmoji, job.config.randomEmojis);
 
         for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
-          if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+          if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) {
             job.shouldStop = true;
             break;
           }
@@ -750,7 +764,7 @@ async function runJobLoop(job) {
 
         if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || accLoop)) {
           for (let s = accDelay; s > 0; s--) {
-            if (job.shouldStop || revokedKeys.has(job.config.accessKey)) {
+            if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) {
               job.shouldStop = true;
               break;
             }
@@ -827,10 +841,11 @@ app.post('/start', async (req, res) => {
     imageName = '',
   } = req.body || {};
 
-  if (!key) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
-  revokedKeys.delete(key);
+  const normalizedKey = String(key || '').trim().toUpperCase();
+  if (!normalizedKey) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
+  revokedKeys.delete(normalizedKey);
 
-  const isAlive = await verifyKeyAlive(key);
+  const isAlive = await verifyKeyAlive(normalizedKey);
   if (!isAlive) {
     return res.status(403).json({ ok: false, error: 'Key geçersiz veya pasif.' });
   }
@@ -896,7 +911,7 @@ app.post('/start', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Hesap/Token ve hedef gerekli.' });
   }
 
-  const jobKey = getJobKey(key, platform);
+  const jobKey = getJobKey(normalizedKey, platform);
   const existing = jobs.get(jobKey);
   if (existing && existing.isRunning) existing.shouldStop = true;
 
@@ -915,7 +930,7 @@ app.post('/start', async (req, res) => {
     logs: [],
     lastKeyCheck: Date.now(),
     config: {
-      accessKey: key,
+      accessKey: normalizedKey,
       platform,
       accounts: normalizedAccounts,
       targets: normalizedTargets,
@@ -940,8 +955,9 @@ app.post('/start', async (req, res) => {
 });
 
 app.post('/stop', (req, res) => {
-  const { key, platform = 'telegram' } = req.body || {};
-  const job = jobs.get(getJobKey(key, platform));
+  const normalizedKey = String(req.body?.key || '').trim().toUpperCase();
+  const platform = req.body?.platform || 'telegram';
+  const job = jobs.get(getJobKey(normalizedKey, platform));
   if (job) {
     job.shouldStop = true;
     saveActiveJobs();
@@ -951,9 +967,9 @@ app.post('/stop', (req, res) => {
 });
 
 app.get('/status', (req, res) => {
-  const key = req.query.key;
+  const normalizedKey = String(req.query.key || '').trim().toUpperCase();
   const platform = req.query.platform || 'telegram';
-  const job = jobs.get(getJobKey(key, platform));
+  const job = jobs.get(getJobKey(normalizedKey, platform));
   if (!job) {
     return res.json({
       ok: true,
@@ -991,8 +1007,11 @@ function checkSuperAdmin(req, res, next) {
 }
 
 app.post('/api/super/revoke-key', checkSuperAdmin, (req, res) => {
-  const key = String(req.body?.key || '').trim();
+  const key = String(req.body?.key || '').trim().toUpperCase();
   if (!key) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
+  if (isPrivilegedKey(key)) {
+    return res.status(400).json({ ok: false, error: 'Owner/Admin key iptal edilemez.' });
+  }
   const stoppedCount = stopJobsByAccessKey(key, 'Süper Admin keyi sildi, bot durduruldu.');
   res.json({ ok: true, revokedKey: key, stoppedCount });
 });
