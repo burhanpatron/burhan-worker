@@ -18,7 +18,11 @@ app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
 const PORT = process.env.PORT || 3000;
-const RENDER_URL = process.env.RENDER_EXTERNAL_URL || 'https://burhan-worker-production.up.railway.app';
+const WORKER_SELF_URL =
+  process.env.RAILWAY_PUBLIC_DOMAIN
+    ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
+    : (process.env.RENDER_EXTERNAL_URL || 'https://burhan-worker-production.up.railway.app');
+
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://umbdtlrknqqxcxqmzdjv.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_LAGLD75oxa3zpmUZk-GolA_Ictsn7Ck';
 
@@ -28,6 +32,12 @@ const TG_API_ID = parseInt(process.env.TG_API_ID || '39356601', 10);
 const TG_API_HASH = process.env.TG_API_HASH || '1c90ca135411336c51bcc1e15693c846';
 
 const MAX_ACCOUNTS = 30;
+const PLATFORM_LIMITS = {
+  discord: 20,
+  telegram_bot: 20,
+  telegram_user: 12,
+  whatsapp: 4,
+};
 const MAX_TARGETS = 10;
 const MAX_LINES = 95000;
 const DEFAULT_EMOJIS = ['🚀', '🔥', '💫', '🏆', '🎁', '🔞', '🔊', '🏴‍☠️'];
@@ -37,16 +47,16 @@ const WA_GROUP_CACHE_FILE = path.join(__dirname, 'wa_group_cache.json');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
-function isSignalOrDecryptError(msg) {
-  return /sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection/i.test(
+function isSafeToSwallowError(msg) {
+  return /sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|socket hang up|fetch failed/i.test(
     String(msg || '')
   );
 }
 
 process.on('unhandledRejection', (reason) => {
   const msg = String(reason?.message || reason || '');
-  if (isSignalOrDecryptError(msg)) {
-    console.warn('[GUARD-REJECTION] Yakalanan hata (servis devam ediyor):', msg);
+  if (isSafeToSwallowError(msg)) {
+    console.warn('[GUARD-REJECTION]', msg);
   } else {
     console.error('[UNHANDLED]', msg);
   }
@@ -54,8 +64,8 @@ process.on('unhandledRejection', (reason) => {
 
 process.on('uncaughtException', (err) => {
   const msg = String(err?.message || err || '');
-  if (isSignalOrDecryptError(msg)) {
-    console.warn('[GUARD-EXCEPTION] Yakalanan kritik hata (servis ayakta):', msg);
+  if (isSafeToSwallowError(msg)) {
+    console.warn('[GUARD-EXCEPTION]', msg);
     return;
   }
   console.error('[UNCAUGHT]', msg);
@@ -65,7 +75,6 @@ const jobs = new Map();
 const waSessions = new Map();
 const waLocks = new Map();
 
-// WhatsApp Grup JID Cache: "phone::normalizedName" -> "120363...@g.us"
 let waGroupCache = new Map();
 function loadWaGroupCache() {
   try {
@@ -96,6 +105,82 @@ function cleanPhone(raw) {
 
 function trTimeNow() {
   return new Date().toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false });
+}
+
+function getPlatformMaxAccounts(platform, accounts = [], mode = 'bot') {
+  if (platform === 'discord') return PLATFORM_LIMITS.discord;
+  if (platform === 'whatsapp') return PLATFORM_LIMITS.whatsapp;
+  if (platform === 'telegram') {
+    const hasUser =
+      mode === 'user' ||
+      (Array.isArray(accounts) && accounts.some((a) => a && a.mode === 'user'));
+    return hasUser ? PLATFORM_LIMITS.telegram_user : PLATFORM_LIMITS.telegram_bot;
+  }
+  return MAX_ACCOUNTS;
+}
+
+function getJobKey(key, platform) {
+  return `${key}::${platform}`;
+}
+
+function addJobLog(job, message, type = 'info') {
+  const time = trTimeNow();
+  job.logs.unshift({ time, message, type });
+  if (job.logs.length > 100) job.logs.pop();
+}
+
+function parseDataUrl(dataUrl, fallbackName = 'image.png') {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  const mime = match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  const ext = (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+  return { mime, buffer, filename: fallbackName || `image.${ext}` };
+}
+
+function normalizeAccountTargets(acc) {
+  if (Array.isArray(acc.targets) && acc.targets.length > 0) {
+    return acc.targets.map((t) => String(t).trim()).filter(Boolean).slice(0, MAX_TARGETS);
+  }
+  if (acc.chatId) {
+    return String(acc.chatId).split(',').map((t) => t.trim()).filter(Boolean).slice(0, MAX_TARGETS);
+  }
+  return [];
+}
+
+function getAccountDelaySec(acc, fallbackDelay = 2) {
+  if (acc.randDelay) {
+    const min = Math.min(10000, Math.max(1, Number(acc.minDelay) || 3));
+    const max = Math.min(10000, Math.max(min, Number(acc.maxDelay) || 8));
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+  return Math.min(10000, Math.max(1, Number(acc.delaySec) || Number(fallbackDelay) || 2));
+}
+
+function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
+  let out = text;
+  if (useRandomEmoji) {
+    const list = Array.isArray(emojiList) && emojiList.length > 0 ? emojiList : DEFAULT_EMOJIS;
+    const emoji = list[Math.floor(Math.random() * list.length)];
+    out = `${out} ${emoji}`;
+  }
+  if (useRandomSuffix) {
+    const code = Math.floor(10000 + Math.random() * 90000);
+    out = `${out} #${code}`;
+  }
+  return out;
+}
+
+function formatErrorLog(accIdx, target, errMsg) {
+  const s = String(errMsg || '');
+  if (/flood_wait|peer_flood|too many requests|rate limit|\b429\b|spam|slowmode_wait/i.test(s)) {
+    return { text: `[HATA #${accIdx + 1}] -> ${target}: [! SPAM TESPİTİ !]`, type: 'spam' };
+  }
+  if (/not enough rights|chat_send_plain_forbidden|chat_write_forbidden|user_banned_in_channel|restricted|muted|missing permissions|cannot send messages|forbidden/i.test(s)) {
+    return { text: `[HATA #${accIdx + 1}] -> ${target}: [! MUTE TESPİTİ !]`, type: 'mute' };
+  }
+  return { text: `[HATA #${accIdx + 1}] -> ${target}: ${s}`, type: 'error' };
 }
 
 async function clearWaSession(rawPhone) {
@@ -201,28 +286,19 @@ async function waitForWaOpen(sessionObj, timeoutMs = 20000) {
 async function resolveWhatsAppJid(phone, sock, targetNameOrJid) {
   const raw = String(targetNameOrJid || '').trim();
   if (!raw) throw new Error('Hedef boş');
-
-  // Zaten JID ise direkt kilitli döndür
-  if (raw.includes('@g.us') || raw.includes('@s.whatsapp.net')) {
-    return raw;
-  }
+  if (raw.includes('@g.us') || raw.includes('@s.whatsapp.net')) return raw;
 
   const cacheKey = `${phone}::${raw.toLowerCase()}`;
   const cachedJid = waGroupCache.get(cacheKey);
-  if (cachedJid) {
-    return cachedJid;
-  }
+  if (cachedJid) return cachedJid;
 
-  // İlk kez isimle aranırsa grubu bul ve JID'i kalıcı olarak kilitle
   const groups = await sock.groupFetchAllParticipating();
   const targetLower = raw.toLowerCase();
   const found =
     Object.values(groups).find((g) => (g.subject || '').toLowerCase() === targetLower) ||
     Object.values(groups).find((g) => (g.subject || '').toLowerCase().includes(targetLower));
 
-  if (!found) {
-    throw new Error(`WhatsApp grubu bulunamadı: "${raw}"`);
-  }
+  if (!found) throw new Error(`WhatsApp grubu bulunamadı: "${raw}"`);
 
   waGroupCache.set(cacheKey, found.id);
   saveWaGroupCache();
@@ -234,19 +310,13 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
   return withWaLock(phone, async () => {
     const session = await getOrCreateWaSocket(phone, false);
     const isOpen = await waitForWaOpen(session, 20000);
-    if (!isOpen) {
-      throw new Error('WhatsApp bağlantısı açık değil. Yeniden bağlanıyor.');
-    }
+    if (!isOpen) throw new Error('WhatsApp bağlantısı açık değil. Yeniden bağlanıyor.');
     const sock = session.sock;
     const jid = await resolveWhatsAppJid(phone, sock, targetNameOrJid);
 
     const parsed = parseDataUrl(imageData, imageName);
     if (parsed) {
-      await sock.sendMessage(jid, {
-        image: parsed.buffer,
-        caption: text,
-        mimetype: parsed.mime,
-      });
+      await sock.sendMessage(jid, { image: parsed.buffer, caption: text, mimetype: parsed.mime });
     } else {
       await sock.sendMessage(jid, { text });
     }
@@ -267,7 +337,7 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
     return client;
   }
   if (!client.connected) {
-    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} bağlantısı koptu, yeniden bağlanılıyor...`, 'info');
+    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
     try {
       await client.connect();
     } catch {
@@ -285,121 +355,8 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
   return client;
 }
 
-function getJobKey(key, platform) {
-  return `${key}::${platform}`;
-}
-
-function saveActiveJobs() {
-  try {
-    const data = {};
-    for (const [k, job] of jobs.entries()) {
-      if (job.isRunning && !job.shouldStop) data[k] = job.config;
-    }
-    fs.writeFileSync(JOBS_FILE, JSON.stringify(data));
-  } catch {}
-}
-
-function restoreActiveJobs() {
-  try {
-    if (!fs.existsSync(JOBS_FILE)) return;
-    const raw = fs.readFileSync(JOBS_FILE, 'utf8');
-    const saved = JSON.parse(raw || '{}');
-    for (const [jobKey, config] of Object.entries(saved)) {
-      if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
-      const job = {
-        isRunning: false,
-        shouldStop: false,
-        status: 'starting',
-        statusLabel: 'Otomatik Kurtarıldı',
-        processed: 0,
-        total: 0,
-        successCount: 0,
-        errorCount: 0,
-        lastMessage: '',
-        countdownLabel: '',
-        alert: null,
-        logs: [],
-        lastKeyCheck: Date.now(),
-        config,
-      };
-      jobs.set(jobKey, job);
-      addJobLog(job, 'Sunucu restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
-      runJobLoop(job);
-    }
-  } catch {}
-}
-
-function addJobLog(job, message, type = 'info') {
-  const time = trTimeNow();
-  job.logs.unshift({ time, message, type });
-  if (job.logs.length > 100) job.logs.pop();
-}
-
-function formatErrorLog(accIdx, target, errMsg) {
-  const s = String(errMsg || '');
-  if (/flood_wait|peer_flood|too many requests|rate limit|\b429\b|spam|slowmode_wait/i.test(s)) {
-    return {
-      text: `[HATA #${accIdx + 1}] -> ${target}: [! SPAM TESPİTİ !]`,
-      type: 'spam',
-    };
-  }
-  if (/not enough rights|chat_send_plain_forbidden|chat_write_forbidden|user_banned_in_channel|restricted|muted|missing permissions|cannot send messages|forbidden/i.test(s)) {
-    return {
-      text: `[HATA #${accIdx + 1}] -> ${target}: [! MUTE TESPİTİ !]`,
-      type: 'mute',
-    };
-  }
-  return {
-    text: `[HATA #${accIdx + 1}] -> ${target}: ${s}`,
-    type: 'error',
-  };
-}
-
-function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
-  let out = text;
-  if (useRandomEmoji) {
-    const list = Array.isArray(emojiList) && emojiList.length > 0 ? emojiList : DEFAULT_EMOJIS;
-    const emoji = list[Math.floor(Math.random() * list.length)];
-    out = `${out} ${emoji}`;
-  }
-  if (useRandomSuffix) {
-    const code = Math.floor(10000 + Math.random() * 90000);
-    out = `${out} #${code}`;
-  }
-  return out;
-}
-
-function parseDataUrl(dataUrl, fallbackName = 'image.png') {
-  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
-  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-  if (!match) return null;
-  const mime = match[1];
-  const buffer = Buffer.from(match[2], 'base64');
-  const ext = (mime.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-  return { mime, buffer, filename: fallbackName || `image.${ext}` };
-}
-
-function normalizeAccountTargets(acc) {
-  if (Array.isArray(acc.targets) && acc.targets.length > 0) {
-    return acc.targets.map((t) => String(t).trim()).filter(Boolean).slice(0, MAX_TARGETS);
-  }
-  if (acc.chatId) {
-    return String(acc.chatId).split(',').map((t) => t.trim()).filter(Boolean).slice(0, MAX_TARGETS);
-  }
-  return [];
-}
-
-function getAccountDelaySec(acc, fallbackDelay = 2) {
-  if (acc.randDelay) {
-    const min = Math.max(1, Number(acc.minDelay) || 3);
-    const max = Math.max(min, Number(acc.maxDelay) || 8);
-    return Math.floor(Math.random() * (max - min + 1)) + min;
-  }
-  return Math.max(1, Number(acc.delaySec) || Number(fallbackDelay) || 2);
-}
-
 async function verifyKeyAlive(accessKey) {
-  if (!SUPABASE_URL || !SUPABASE_KEY || SUPABASE_URL.includes('your-project')) return true;
+  if (!SUPABASE_URL || !SUPABASE_KEY) return true;
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_and_lock_key`, {
       method: 'POST',
@@ -468,25 +425,56 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
       headers: { Authorization: authHeader },
       body: form,
     });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Discord ${res.status}: ${errText.slice(0, 120)}`);
-    }
+    if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 120)}`);
     return;
   }
 
   const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
     method: 'POST',
-    headers: {
-      Authorization: authHeader,
-      'Content-Type': 'application/json',
-    },
+    headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
     body: JSON.stringify({ content: text }),
   });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Discord ${res.status}: ${errText.slice(0, 120)}`);
-  }
+  if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 120)}`);
+}
+
+function saveActiveJobs() {
+  try {
+    const data = {};
+    for (const [k, job] of jobs.entries()) {
+      if (job.isRunning && !job.shouldStop) data[k] = job.config;
+    }
+    fs.writeFileSync(JOBS_FILE, JSON.stringify(data));
+  } catch {}
+}
+
+function restoreActiveJobs() {
+  try {
+    if (!fs.existsSync(JOBS_FILE)) return;
+    const raw = fs.readFileSync(JOBS_FILE, 'utf8');
+    const saved = JSON.parse(raw || '{}');
+    for (const [jobKey, config] of Object.entries(saved)) {
+      if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
+      const job = {
+        isRunning: false,
+        shouldStop: false,
+        status: 'starting',
+        statusLabel: 'Otomatik Kurtarıldı',
+        processed: 0,
+        total: 0,
+        successCount: 0,
+        errorCount: 0,
+        lastMessage: '',
+        countdownLabel: '',
+        alert: null,
+        logs: [],
+        lastKeyCheck: Date.now(),
+        config,
+      };
+      jobs.set(jobKey, job);
+      addJobLog(job, 'Restart sonrası iş otomatik geri yüklendi.', 'info');
+      runJobLoop(job);
+    }
+  } catch {}
 }
 
 function buildMonitorSnapshot(config) {
@@ -540,9 +528,8 @@ async function runJobLoop(job) {
       if (job.shouldStop) break;
       const acc = job.config.accounts[i];
       if (acc.mode !== 'user') continue;
-      const sessionStr = acc.token.trim();
       try {
-        await ensureTelegramConnected(sessionStr, tgClients, job, i);
+        await ensureTelegramConnected(acc.token.trim(), tgClients, job, i);
         addJobLog(job, `Hesap #${i + 1} (StringSession) bağlandı.`, 'success');
       } catch (err) {
         addJobLog(job, `Hesap #${i + 1} bağlanamadı: ${err.message}`, 'error');
@@ -560,7 +547,6 @@ async function runJobLoop(job) {
     const ownTargets = normalizeAccountTargets(acc);
     const accTargets = [...(ownTargets.length > 0 ? ownTargets : job.config.targets)];
 
-    // WhatsApp için hedef isimlerini ilk başta JID'e kilitle
     if (job.config.platform === 'whatsapp' && accTargets.length > 0) {
       const phone = cleanPhone(acc.token);
       try {
@@ -571,7 +557,7 @@ async function runJobLoop(job) {
             try {
               const jid = await withWaLock(phone, () => resolveWhatsAppJid(phone, session.sock, accTargets[t]));
               if (jid !== accTargets[t]) {
-                addJobLog(job, `[WA-KİLİT] "${accTargets[t]}" -> ${jid} kilitlendi (isim değişse de devam).`, 'info');
+                addJobLog(job, `[WA-KİLİT] "${accTargets[t]}" -> ${jid} kilitlendi.`, 'info');
                 accTargets[t] = jid;
               }
             } catch {}
@@ -579,12 +565,6 @@ async function runJobLoop(job) {
         }
       } catch {}
     }
-
-    addJobLog(
-      job,
-      `Hesap #${accIdx + 1} başlatıldı (${acc.randDelay ? `${acc.minDelay}-${acc.maxDelay} sn rastgele` : `${Math.max(1, Number(acc.delaySec) || 2)} sn`}, ${acc.messages.length} mesaj)`,
-      'info'
-    );
 
     do {
       const currentMsgs = acc.messages || [];
@@ -597,16 +577,15 @@ async function runJobLoop(job) {
           if (!alive) {
             job.shouldStop = true;
             job.statusLabel = 'Key Kapatıldı';
-            job.alert = { message: 'Erişim anahtarınız yönetici tarafından kapatıldığı için gönderim durduruldu.' };
-            addJobLog(job, '7/24 Kill-Switch: Key pasif edildi, durduruluyor.', 'error');
+            job.alert = { message: 'Key kapatıldığı için gönderim durduruldu.' };
+            addJobLog(job, 'Key pasif edildi, durduruluyor.', 'error');
             break;
           }
         }
 
         const accDelay = getAccountDelaySec(acc, job.config.delaySec);
-
-        if (!accTargets || accTargets.length === 0) {
-          addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
+        if (!accTargets.length) {
+          addJobLog(job, `Hesap #${accIdx + 1} için hedef yok.`, 'error');
           break;
         }
 
@@ -618,7 +597,6 @@ async function runJobLoop(job) {
         const useImgData = acc.imageData || job.config.imageData || '';
         const useImgName = acc.imageName || job.config.imageName || 'photo.png';
         const useImgUrl = acc.imageUrl || job.config.imageUrl || '';
-
         const finalMsg = applyDecorations(rawMsg, useSuffix, useEmoji, job.config.randomEmojis);
 
         for (let tIdx = 0; tIdx < accTargets.length; tIdx++) {
@@ -656,10 +634,7 @@ async function runJobLoop(job) {
             addJobLog(job, formatted.text, formatted.type);
 
             if (job.config.platform === 'telegram' && acc.mode === 'user' && (errMsg.includes('TIMEOUT') || errMsg.includes('Not connected'))) {
-              try {
-                const oldClient = tgClients.get(acc.token.trim());
-                if (oldClient) await oldClient.disconnect();
-              } catch {}
+              try { await tgClients.get(acc.token.trim())?.disconnect(); } catch {}
               tgClients.delete(acc.token.trim());
             }
           }
@@ -676,7 +651,7 @@ async function runJobLoop(job) {
           }
         }
       }
-    } while ((acc.loop !== undefined ? Boolean(acc.loop) : Boolean(job.config.loop)) && !job.shouldStop);
+    } while (accLoop && !job.shouldStop);
   }
 
   try {
@@ -696,12 +671,11 @@ async function runJobLoop(job) {
   }
 }
 
-/* ==================== WHATSAPP EŞLEŞTİRME ENDPOINT ==================== */
 app.post('/wa/pair', async (req, res) => {
   try {
     const phone = cleanPhone(req.body?.phone);
     if (!phone || phone.length < 10) {
-      return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
+      return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz.' });
     }
     const session = await getOrCreateWaSocket(phone, true);
     await new Promise((r) => setTimeout(r, 2500));
@@ -748,22 +722,34 @@ app.post('/start', (req, res) => {
 
   if (!key) return res.status(400).json({ ok: false, error: 'Key gerekli.' });
 
+  const platformLimit = getPlatformMaxAccounts(platform, accounts, mode);
+  const incomingCount = Array.isArray(accounts) && accounts.length > 0
+    ? accounts.length
+    : (Array.isArray(tokens) ? tokens.length : 0);
+
+  if (incomingCount > platformLimit) {
+    return res.status(400).json({
+      ok: false,
+      error: `Bu platform/mod için en fazla ${platformLimit} hesap başlatılabilir.`,
+    });
+  }
+
   let normalizedAccounts = [];
   if (Array.isArray(accounts) && accounts.length > 0) {
-    normalizedAccounts = accounts.slice(0, MAX_ACCOUNTS).map((a) => {
+    normalizedAccounts = accounts.slice(0, platformLimit).map((a) => {
       const accTargets = normalizeAccountTargets(a);
       return {
         token: String(a.token || '').trim(),
         mode: a.mode || mode || 'bot',
         chatId: accTargets.join(', '),
         targets: accTargets,
-        delaySec: Math.max(1, Number(a.delaySec) || Number(delaySec) || 2),
+        delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || Number(delaySec) || 2)),
         loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(loop),
         randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(randomSuffix),
         randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(randomEmoji),
         randDelay: Boolean(a.randDelay),
-        minDelay: Math.max(1, Number(a.minDelay) || 3),
-        maxDelay: Math.max(1, Number(a.maxDelay) || 8),
+        minDelay: Math.min(10000, Math.max(1, Number(a.minDelay) || 3)),
+        maxDelay: Math.min(10000, Math.max(1, Number(a.maxDelay) || 8)),
         imageData: a.imageData || '',
         imageName: a.imageName || '',
         imageUrl: a.imageUrl || '',
@@ -776,12 +762,12 @@ app.post('/start', (req, res) => {
     const cleanMsgs = Array.isArray(messages)
       ? messages.map((m) => String(m).trim()).filter(Boolean).slice(0, MAX_LINES)
       : [];
-    normalizedAccounts = tokens.slice(0, MAX_ACCOUNTS).map((t) => ({
+    normalizedAccounts = tokens.slice(0, platformLimit).map((t) => ({
       token: String(t).trim(),
       mode: mode || 'bot',
       chatId: '',
       targets: [],
-      delaySec: Math.max(1, Number(delaySec) || 2),
+      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 2)),
       loop: Boolean(loop),
       randomSuffix: Boolean(randomSuffix),
       randomEmoji: Boolean(randomEmoji),
@@ -801,7 +787,7 @@ app.post('/start', (req, res) => {
 
   const hasCustomTargets = normalizedAccounts.some((a) => a.targets.length > 0);
   if (!normalizedAccounts.length || (!normalizedTargets.length && !hasCustomTargets)) {
-    return res.status(400).json({ ok: false, error: 'Hesap/Token ve en az 1 hedef veya özel Chat ID gerekli.' });
+    return res.status(400).json({ ok: false, error: 'Hesap/Token ve hedef gerekli.' });
   }
 
   const jobKey = getJobKey(key, platform);
@@ -827,7 +813,7 @@ app.post('/start', (req, res) => {
       platform,
       accounts: normalizedAccounts,
       targets: normalizedTargets,
-      delaySec: Math.max(1, Number(delaySec) || 2),
+      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 2)),
       loop: Boolean(loop),
       randomSuffix: Boolean(randomSuffix),
       randomEmoji: Boolean(randomEmoji),
@@ -840,7 +826,7 @@ app.post('/start', (req, res) => {
 
   jobs.set(jobKey, job);
   runJobLoop(job);
-  res.json({ ok: true, status: 'started' });
+  res.json({ ok: true, status: 'started', limit: platformLimit });
 });
 
 app.post('/stop', (req, res) => {
@@ -849,7 +835,7 @@ app.post('/stop', (req, res) => {
   if (job) {
     job.shouldStop = true;
     saveActiveJobs();
-    addJobLog(job, 'Kullanıcı tarafından durdurma istendi.', 'info');
+    addJobLog(job, 'Durdurma istendi.', 'info');
   }
   res.json({ ok: true });
 });
@@ -886,7 +872,6 @@ app.get('/status', (req, res) => {
   });
 });
 
-/* ==================== SÜPER ADMİN API ==================== */
 function checkSuperAdmin(req, res, next) {
   const auth = req.headers['x-super-admin-key'] || req.query.superKey || req.body?.superKey;
   if (!auth || auth !== SUPER_ADMIN_KEY) {
@@ -949,7 +934,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
   if (action === 'stop') {
     job.shouldStop = true;
     saveActiveJobs();
-    addJobLog(job, '[SUPER ADMIN] Gönderim durduruldu.', 'error');
+    addJobLog(job, '[SUPER ADMIN] Durduruldu.', 'error');
     return res.json({ ok: true });
   }
 
@@ -957,7 +942,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
     if (typeof config.loop === 'boolean') job.config.loop = config.loop;
     if (typeof config.randomSuffix === 'boolean') job.config.randomSuffix = config.randomSuffix;
     if (typeof config.randomEmoji === 'boolean') job.config.randomEmoji = config.randomEmoji;
-    if (config.delaySec) job.config.delaySec = Math.max(1, Number(config.delaySec));
+    if (config.delaySec) job.config.delaySec = Math.min(10000, Math.max(1, Number(config.delaySec)));
     if (Array.isArray(config.targets)) job.config.targets = config.targets.map((t) => String(t).trim()).filter(Boolean);
 
     if (Array.isArray(config.accounts)) {
@@ -972,7 +957,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
           mode: a.mode || oldAcc.mode || 'bot',
           chatId: accTargets.join(', '),
           targets: accTargets,
-          delaySec: Math.max(1, Number(a.delaySec) || job.config.delaySec || 2),
+          delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || job.config.delaySec || 2)),
           loop: a.loop !== undefined ? Boolean(a.loop) : (oldAcc.loop !== undefined ? Boolean(oldAcc.loop) : Boolean(job.config.loop)),
           randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : (oldAcc.randomSuffix !== undefined ? Boolean(oldAcc.randomSuffix) : Boolean(job.config.randomSuffix)),
           randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config.randomEmoji)),
@@ -987,7 +972,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
       });
     }
     saveActiveJobs();
-    addJobLog(job, '[SUPER ADMIN] Ayarlar / TXT canlı olarak güncellendi.', 'info');
+    addJobLog(job, '[SUPER ADMIN] Güncellendi.', 'info');
   }
 
   if (action === 'restart') {
@@ -998,125 +983,10 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-/* ==================== SÜPER ADMİN WEB PANELİ ==================== */
-app.get('/superadmin', (_req, res) => {
-  res.send(`<!DOCTYPE html>
-<html lang="tr">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Süper Admin Paneli</title>
-<style>
-  body { background:#0f1117; color:#e5e7eb; font-family:system-ui,sans-serif; margin:0; padding:16px; }
-  .card { background:#181b25; border:1px solid #2c3142; border-radius:12px; padding:14px; margin-bottom:16px; }
-  input, textarea, select { width:100%; box-sizing:border-box; background:#0f1117; color:#fff; border:1px solid #374151; border-radius:8px; padding:8px; margin-top:4px; margin-bottom:10px; font-family:monospace; font-size:12px; }
-  button { background:#7c3aed; color:#fff; border:none; border-radius:8px; padding:9px 14px; cursor:pointer; font-weight:600; margin-right:6px; margin-top:4px; }
-  button.stop { background:#dc2626; }
-  button.restart { background:#16a34a; }
-  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
-  .badge { padding:3px 8px; border-radius:6px; font-size:11px; font-weight:700; }
-  .on { background:#14532d; color:#86efac; }
-  .off { background:#7f1d1d; color:#fca5a5; }
-  label { font-size:12px; color:#9ca3af; display:block; }
-  .chk { display:inline-flex; align-items:center; gap:5px; margin-right:12px; color:#e5e7eb; font-size:12px; }
-  .chk input { width:auto; margin:0; }
-  .log { background:#090b10; padding:8px; border-radius:6px; font-family:monospace; font-size:11px; max-height:140px; overflow:auto; }
-  .log-mute { color:#ff4d4d; font-weight:700; }
-  .log-spam { color:#38bdf8; font-weight:700; }
-  .log-ok { color:#86efac; }
-</style>
-</head>
-<body>
-<h2>Süper Admin Kontrol Paneli</h2>
-<div class="card">
-  <label>Süper Admin Şifresi</label>
-  <input id="sk" type="password" placeholder="SUPER_ADMIN_KEY giriniz...">
-  <button onclick="loadJobs()">Giriş / Yenile</button>
-</div>
-<div id="list"></div>
-<script>
-async function api(url, opts={}) {
-  const sk = document.getElementById('sk').value.trim();
-  opts.headers = Object.assign({'Content-Type':'application/json', 'x-super-admin-key': sk}, opts.headers||{});
-  const r = await fetch(url, opts);
-  return r.json();
-}
-function logCls(t) {
-  if (t === 'mute' || t === 'error') return 'log-mute';
-  if (t === 'spam') return 'log-spam';
-  if (t === 'success') return 'log-ok';
-  return '';
-}
-async function loadJobs() {
-  const data = await api('/api/super/jobs');
-  const box = document.getElementById('list');
-  if (!data.ok) { box.innerHTML = '<div class="card" style="color:#f87171">Hata: '+data.error+'</div>'; return; }
-  if (!data.jobs.length) { box.innerHTML = '<div class="card">Aktif veya kayıtlı iş yok.</div>'; return; }
-  box.innerHTML = data.jobs.map((j, idx) => \`
-    <div class="card">
-      <div class="row">
-        <strong>\${j.accessKey} (\${j.platform.toUpperCase()})</strong>
-        <span class="badge \${j.isRunning?'on':'off'}">\${j.isRunning?'ÇALIŞIYOR':'DURDU'} - \${j.statusLabel}</span>
-        <span style="font-size:12px">OK: \${j.successCount} | Hata: \${j.errorCount}</span>
-      </div>
-      <div style="font-size:12px;color:#a78bfa;margin-bottom:8px;">Son Giden Mesaj: \${j.lastMessage || '-'}</div>
-      <div id="accs_\${idx}">
-        \${j.config.accounts.map((a, aIdx) => \`
-          <div style="border:1px solid #374151;padding:10px;border-radius:8px;margin-bottom:8px;">
-            <label>Hesap #\${aIdx+1} Token / String Session (\${a.mode})</label>
-            <input id="tok_\${idx}_\${aIdx}" value="\${a.token}">
-            <label>Chat ID / Hedefler</label>
-            <input id="cid_\${idx}_\${aIdx}" value="\${(a.targets||[]).join(', ')}">
-            <label>Gecikme (sn)</label>
-            <input id="adel_\${idx}_\${aIdx}" type="number" value="\${a.delaySec}">
-            <div class="row">
-              <label class="chk"><input type="checkbox" id="aloop_\${idx}_\${aIdx}" \${a.loop?'checked':''}> Döngü</label>
-              <label class="chk"><input type="checkbox" id="asuf_\${idx}_\${aIdx}" \${a.randomSuffix?'checked':''}> #Etiket</label>
-              <label class="chk"><input type="checkbox" id="aemo_\${idx}_\${aIdx}" \${a.randomEmoji?'checked':''}> Emoji</label>
-              <span style="font-size:11px;color:#9ca3af;">Görsel: \${a.hasImage ? (a.imageName || 'VAR') : 'YOK'}</span>
-            </div>
-            <label>TXT Mesajlar (Her satır 1 mesaj)</label>
-            <textarea id="msg_\${idx}_\${aIdx}" rows="4">\${(a.messages||[]).join('\\n')}</textarea>
-          </div>
-        \`).join('')}
-      </div>
-      <button onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'save')">Kaydet (Canlı Güncelle)</button>
-      <button class="restart" onclick="saveJob('\${j.jobKey}', \${idx}, \${j.config.accounts.length}, 'restart')">Kaydet & Yeniden Başlat</button>
-      <button class="stop" onclick="stopJob('\${j.jobKey}')">Durdur</button>
-      <div class="log" style="margin-top:10px;">\${(j.logs||[]).map(l => '<div class="'+logCls(l.type)+'">['+l.time+'] '+l.message+'</div>').join('')}</div>
-    </div>
-  \`).join('');
-}
-async function stopJob(jobKey) {
-  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action:'stop' }) });
-  setTimeout(loadJobs, 500);
-}
-async function saveJob(jobKey, idx, accCount, action) {
-  const accounts = [];
-  for (let a=0; a<accCount; a++) {
-    accounts.push({
-      token: document.getElementById('tok_'+idx+'_'+a).value.trim(),
-      chatId: document.getElementById('cid_'+idx+'_'+a).value.trim(),
-      delaySec: Number(document.getElementById('adel_'+idx+'_'+a).value) || 2,
-      loop: document.getElementById('aloop_'+idx+'_'+a).checked,
-      randomSuffix: document.getElementById('asuf_'+idx+'_'+a).checked,
-      randomEmoji: document.getElementById('aemo_'+idx+'_'+a).checked,
-      messages: document.getElementById('msg_'+idx+'_'+a).value.split('\\n').map(x=>x.trim()).filter(Boolean)
-    });
-  }
-  await api('/api/super/update', { method:'POST', body: JSON.stringify({ jobKey, action, config: { accounts } }) });
-  alert('Güncellendi!');
-  setTimeout(loadJobs, 500);
-}
-</script>
-</body>
-</html>`);
-});
-
 app.listen(PORT, () => {
   console.log(`HASDEDELER TOOL worker ${PORT} portunda çalışıyor.`);
   restoreActiveJobs();
   setInterval(() => {
-    fetch(`${RENDER_URL}/ping`).catch(() => {});
+    fetch(`${WORKER_SELF_URL}/ping`).catch(() => {});
   }, 10 * 60 * 1000);
 });
