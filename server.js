@@ -47,28 +47,35 @@ const WA_GROUP_CACHE_FILE = path.join(__dirname, 'wa_group_cache.json');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
-function isSafeToSwallowError(msg) {
-  return /sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|socket hang up|fetch failed/i.test(
-    String(msg || '')
+function extractErrText(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  return `${err.message || ''} ${err.stack || ''} ${err.errorMessage || ''}`.trim();
+}
+
+function isSafeToSwallowError(err) {
+  const text = extractErrText(err);
+  return /_updateloop|update loop|updates\.js|gramjs|sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|enotfound|eai_again|socket hang up|fetch failed|auth_key_duplicated/i.test(
+    text
   );
 }
 
 process.on('unhandledRejection', (reason) => {
-  const msg = String(reason?.message || reason || '');
-  if (isSafeToSwallowError(msg)) {
-    console.warn('[GUARD-REJECTION]', msg);
+  const text = extractErrText(reason);
+  if (isSafeToSwallowError(reason)) {
+    console.warn('[GUARD-REJECTION]', text.slice(0, 240));
   } else {
-    console.error('[UNHANDLED]', msg);
+    console.error('[UNHANDLED]', text.slice(0, 400));
   }
 });
 
 process.on('uncaughtException', (err) => {
-  const msg = String(err?.message || err || '');
-  if (isSafeToSwallowError(msg)) {
-    console.warn('[GUARD-EXCEPTION]', msg);
+  const text = extractErrText(err);
+  if (isSafeToSwallowError(err)) {
+    console.warn('[GUARD-EXCEPTION]', text.slice(0, 240));
     return;
   }
-  console.error('[UNCAUGHT]', msg);
+  console.error('[UNCAUGHT]', text.slice(0, 400));
 });
 
 const jobs = new Map();
@@ -76,6 +83,8 @@ const waSessions = new Map();
 const waLocks = new Map();
 
 let waGroupCache = new Map();
+let waCacheDirty = false;
+
 function loadWaGroupCache() {
   try {
     if (!fs.existsSync(WA_GROUP_CACHE_FILE)) return;
@@ -83,13 +92,18 @@ function loadWaGroupCache() {
     waGroupCache = new Map(Object.entries(raw));
   } catch {}
 }
-function saveWaGroupCache() {
+
+function flushWaGroupCache() {
+  if (!waCacheDirty) return;
+  waCacheDirty = false;
   try {
     const obj = Object.fromEntries(waGroupCache.entries());
-    fs.writeFileSync(WA_GROUP_CACHE_FILE, JSON.stringify(obj));
+    fs.writeFile(WA_GROUP_CACHE_FILE, JSON.stringify(obj), () => {});
   } catch {}
 }
+
 loadWaGroupCache();
+setInterval(flushWaGroupCache, 5000);
 
 function withWaLock(phone, fn) {
   const prev = waLocks.get(phone) || Promise.resolve();
@@ -232,13 +246,19 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
 
   sessionObj.sock = sock;
   sessionObj.connectingPromise = new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(sessionObj), 18000);
-    sock.ev.on('connection.update', (u) => {
-      if (u.connection === 'open') {
-        clearTimeout(timer);
-        resolve(sessionObj);
-      }
-    });
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.ev.off('connection.update', onOpenCheck); } catch {}
+      resolve(sessionObj);
+    };
+    const onOpenCheck = (u) => {
+      if (u.connection === 'open' || u.connection === 'close') finish();
+    };
+    const timer = setTimeout(finish, 18000);
+    sock.ev.on('connection.update', onOpenCheck);
   });
 
   waSessions.set(phone, sessionObj);
@@ -301,7 +321,7 @@ async function resolveWhatsAppJid(phone, sock, targetNameOrJid) {
   if (!found) throw new Error(`WhatsApp grubu bulunamadı: "${raw}"`);
 
   waGroupCache.set(cacheKey, found.id);
-  saveWaGroupCache();
+  waCacheDirty = true;
   return found.id;
 }
 
@@ -324,14 +344,25 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
   });
 }
 
+function createGramClient(sessionStr) {
+  return new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
+    connectionRetries: 5,
+    autoReconnect: true,
+    retryDelay: 2500,
+    useWSS: false,
+  });
+}
+
+async function safeDisconnectGram(client) {
+  if (!client) return;
+  try { await client.disconnect(); } catch {}
+  try { if (client._sender) await client._sender.terminate?.(); } catch {}
+}
+
 async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
   let client = tgClients.get(sessionStr);
   if (!client) {
-    client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-      connectionRetries: 10,
-      autoReconnect: true,
-      retryDelay: 2000,
-    });
+    client = createGramClient(sessionStr);
     await client.connect();
     tgClients.set(sessionStr, client);
     return client;
@@ -341,12 +372,8 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
     try {
       await client.connect();
     } catch {
-      try { await client.disconnect(); } catch {}
-      client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-        connectionRetries: 10,
-        autoReconnect: true,
-        retryDelay: 2000,
-      });
+      await safeDisconnectGram(client);
+      client = createGramClient(sessionStr);
       await client.connect();
       tgClients.set(sessionStr, client);
     }
@@ -437,14 +464,35 @@ async function sendDiscord(token, channelId, text, imageData, imageName) {
   if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 120)}`);
 }
 
+function sanitizeConfigForDisk(config) {
+  if (!config) return null;
+  return {
+    ...config,
+    imageData: '',
+    imageName: config.imageName || '',
+    accounts: (config.accounts || []).map((a) => ({
+      ...a,
+      imageData: '',
+      imageName: a.imageName || '',
+    })),
+  };
+}
+
+let saveTimer = null;
 function saveActiveJobs() {
-  try {
-    const data = {};
-    for (const [k, job] of jobs.entries()) {
-      if (job.isRunning && !job.shouldStop) data[k] = job.config;
-    }
-    fs.writeFileSync(JOBS_FILE, JSON.stringify(data));
-  } catch {}
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const data = {};
+      for (const [k, job] of jobs.entries()) {
+        if (job.isRunning && !job.shouldStop) {
+          data[k] = sanitizeConfigForDisk(job.config);
+        }
+      }
+      fs.writeFile(JOBS_FILE, JSON.stringify(data), () => {});
+    } catch {}
+  }, 1500);
 }
 
 function restoreActiveJobs() {
@@ -629,13 +677,14 @@ async function runJobLoop(job) {
             addJobLog(job, `[OK #${accIdx + 1}] -> ${target}: "${finalMsg.slice(0, 40)}"`, 'success');
           } catch (err) {
             errorCount++;
-            const errMsg = String(err?.message || err || '');
+            const errMsg = extractErrText(err);
             const formatted = formatErrorLog(accIdx, target, errMsg);
             addJobLog(job, formatted.text, formatted.type);
 
-            if (job.config.platform === 'telegram' && acc.mode === 'user' && (errMsg.includes('TIMEOUT') || errMsg.includes('Not connected'))) {
-              try { await tgClients.get(acc.token.trim())?.disconnect(); } catch {}
+            if (job.config.platform === 'telegram' && acc.mode === 'user' && isSafeToSwallowError(err)) {
+              const oldClient = tgClients.get(acc.token.trim());
               tgClients.delete(acc.token.trim());
+              await safeDisconnectGram(oldClient);
             }
           }
         }
@@ -658,7 +707,7 @@ async function runJobLoop(job) {
     await Promise.all(job.config.accounts.map((acc, idx) => runAccountWorker(acc, idx)));
   } finally {
     for (const client of tgClients.values()) {
-      try { await client.disconnect(); } catch {}
+      await safeDisconnectGram(client);
     }
     job.isRunning = false;
     job.countdownLabel = '';
@@ -726,13 +775,6 @@ app.post('/start', (req, res) => {
   const incomingCount = Array.isArray(accounts) && accounts.length > 0
     ? accounts.length
     : (Array.isArray(tokens) ? tokens.length : 0);
-
-  if (incomingCount > platformLimit) {
-    return res.status(400).json({
-      ok: false,
-      error: `Bu platform/mod için en fazla ${platformLimit} hesap başlatılabilir.`,
-    });
-  }
 
   let normalizedAccounts = [];
   if (Array.isArray(accounts) && accounts.length > 0) {
@@ -824,9 +866,13 @@ app.post('/start', (req, res) => {
     },
   };
 
+  if (incomingCount > platformLimit) {
+    addJobLog(job, `Limit uyarısı: ${incomingCount} hesap geldi, ilk ${platformLimit} hesap ile başlatıldı.`, 'info');
+  }
+
   jobs.set(jobKey, job);
   runJobLoop(job);
-  res.json({ ok: true, status: 'started', limit: platformLimit });
+  res.json({ ok: true, status: 'started', limit: platformLimit, trimmed: incomingCount > platformLimit });
 });
 
 app.post('/stop', (req, res) => {
