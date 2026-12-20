@@ -33,26 +33,69 @@ const MAX_LINES = 95000;
 const DEFAULT_EMOJIS = ['🚀', '🔥', '💫', '🏆', '🎁', '🔞', '🔊', '🏴‍☠️'];
 const JOBS_FILE = path.join(__dirname, 'active_jobs.json');
 const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
+const WA_GROUP_CACHE_FILE = path.join(__dirname, 'wa_group_cache.json');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
+function isSignalOrDecryptError(msg) {
+  return /sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection/i.test(
+    String(msg || '')
+  );
+}
+
 process.on('unhandledRejection', (reason) => {
   const msg = String(reason?.message || reason || '');
-  if (msg.includes('TIMEOUT') || msg.includes('Not connected') || msg.includes('CONNECTION')) {
-    console.warn('[TG-GUARD] Yakalanan bağlantı hatası (servis devam ediyor):', msg);
+  if (isSignalOrDecryptError(msg)) {
+    console.warn('[GUARD-REJECTION] Yakalanan hata (servis devam ediyor):', msg);
   } else {
     console.error('[UNHANDLED]', msg);
   }
 });
+
 process.on('uncaughtException', (err) => {
-  console.error('[UNCAUGHT]', err?.message || err);
+  const msg = String(err?.message || err || '');
+  if (isSignalOrDecryptError(msg)) {
+    console.warn('[GUARD-EXCEPTION] Yakalanan kritik hata (servis ayakta):', msg);
+    return;
+  }
+  console.error('[UNCAUGHT]', msg);
 });
 
 const jobs = new Map();
 const waSessions = new Map();
+const waLocks = new Map();
+
+// WhatsApp Grup JID Cache: "phone::normalizedName" -> "120363...@g.us"
+let waGroupCache = new Map();
+function loadWaGroupCache() {
+  try {
+    if (!fs.existsSync(WA_GROUP_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(WA_GROUP_CACHE_FILE, 'utf8') || '{}');
+    waGroupCache = new Map(Object.entries(raw));
+  } catch {}
+}
+function saveWaGroupCache() {
+  try {
+    const obj = Object.fromEntries(waGroupCache.entries());
+    fs.writeFileSync(WA_GROUP_CACHE_FILE, JSON.stringify(obj));
+  } catch {}
+}
+loadWaGroupCache();
+
+function withWaLock(phone, fn) {
+  const prev = waLocks.get(phone) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const safeNext = next.catch(() => {});
+  waLocks.set(phone, safeNext);
+  return next;
+}
 
 function cleanPhone(raw) {
   return String(raw || '').replace(/\D/g, '');
+}
+
+function trTimeNow() {
+  return new Date().toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false });
 }
 
 async function clearWaSession(rawPhone) {
@@ -76,6 +119,9 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
   } else {
     const existing = waSessions.get(phone);
     if (existing && existing.sock && existing.ready) return existing;
+    if (existing && existing.sock && existing.connectingPromise) {
+      return existing.connectingPromise;
+    }
     if (existing && existing.sock && !existing.ready) {
       try { existing.sock.ev.removeAllListeners(); } catch {}
       try { existing.sock.end(); } catch {}
@@ -87,7 +133,7 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
   const { state, saveCreds } = await useMultiFileAuthState(authPath);
   const { version } = await fetchLatestBaileysVersion();
 
-  const sessionObj = { sock: null, ready: false, reconnecting: false };
+  const sessionObj = { sock: null, ready: false, reconnecting: false, connectingPromise: null };
   const sock = makeWASocket({
     version,
     logger: pino({ level: 'silent' }),
@@ -100,9 +146,22 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
   });
 
   sessionObj.sock = sock;
+  sessionObj.connectingPromise = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(sessionObj), 18000);
+    sock.ev.on('connection.update', (u) => {
+      if (u.connection === 'open') {
+        clearTimeout(timer);
+        resolve(sessionObj);
+      }
+    });
+  });
+
   waSessions.set(phone, sessionObj);
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => {
+    try { await saveCreds(); } catch {}
+  });
+
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
     if (connection === 'open') {
@@ -121,7 +180,7 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
           getOrCreateWaSocket(phone, false).catch((e) => {
             console.log(`[WA] ${phone} yeniden bağlanma hatası:`, e.message);
           });
-        }, 3000);
+        }, 4000);
       }
     }
   });
@@ -129,7 +188,7 @@ async function getOrCreateWaSocket(rawPhone, forceNew = false) {
   return sessionObj;
 }
 
-async function waitForWaOpen(sessionObj, timeoutMs = 15000) {
+async function waitForWaOpen(sessionObj, timeoutMs = 20000) {
   if (sessionObj.ready) return true;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -139,38 +198,60 @@ async function waitForWaOpen(sessionObj, timeoutMs = 15000) {
   return sessionObj.ready;
 }
 
+async function resolveWhatsAppJid(phone, sock, targetNameOrJid) {
+  const raw = String(targetNameOrJid || '').trim();
+  if (!raw) throw new Error('Hedef boş');
+
+  // Zaten JID ise direkt kilitli döndür
+  if (raw.includes('@g.us') || raw.includes('@s.whatsapp.net')) {
+    return raw;
+  }
+
+  const cacheKey = `${phone}::${raw.toLowerCase()}`;
+  const cachedJid = waGroupCache.get(cacheKey);
+  if (cachedJid) {
+    return cachedJid;
+  }
+
+  // İlk kez isimle aranırsa grubu bul ve JID'i kalıcı olarak kilitle
+  const groups = await sock.groupFetchAllParticipating();
+  const targetLower = raw.toLowerCase();
+  const found =
+    Object.values(groups).find((g) => (g.subject || '').toLowerCase() === targetLower) ||
+    Object.values(groups).find((g) => (g.subject || '').toLowerCase().includes(targetLower));
+
+  if (!found) {
+    throw new Error(`WhatsApp grubu bulunamadı: "${raw}"`);
+  }
+
+  waGroupCache.set(cacheKey, found.id);
+  saveWaGroupCache();
+  return found.id;
+}
+
 async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, imageName) {
   const phone = cleanPhone(rawPhone);
-  const session = await getOrCreateWaSocket(phone, false);
-  const isOpen = await waitForWaOpen(session, 15000);
-  if (!isOpen) {
-    throw new Error('WhatsApp bağlantısı açık değil. Lütfen yeniden eşleştirin.');
-  }
-  const sock = session.sock;
+  return withWaLock(phone, async () => {
+    const session = await getOrCreateWaSocket(phone, false);
+    const isOpen = await waitForWaOpen(session, 20000);
+    if (!isOpen) {
+      throw new Error('WhatsApp bağlantısı açık değil. Yeniden bağlanıyor.');
+    }
+    const sock = session.sock;
+    const jid = await resolveWhatsAppJid(phone, sock, targetNameOrJid);
 
-  let jid = targetNameOrJid.trim();
-  if (!jid.includes('@')) {
-    const groups = await sock.groupFetchAllParticipating();
-    const targetLower = jid.toLowerCase();
-    const found = Object.values(groups).find(
-      (g) => (g.subject || '').toLowerCase() === targetLower
-    ) || Object.values(groups).find(
-      (g) => (g.subject || '').toLowerCase().includes(targetLower)
-    );
-    if (!found) throw new Error(`WhatsApp grubu bulunamadı: "${jid}"`);
-    jid = found.id;
-  }
-
-  const parsed = parseDataUrl(imageData, imageName);
-  if (parsed) {
-    await sock.sendMessage(jid, {
-      image: parsed.buffer,
-      caption: text,
-      mimetype: parsed.mime,
-    });
-  } else {
-    await sock.sendMessage(jid, { text });
-  }
+    const parsed = parseDataUrl(imageData, imageName);
+    if (parsed) {
+      await sock.sendMessage(jid, {
+        image: parsed.buffer,
+        caption: text,
+        mimetype: parsed.mime,
+      });
+    } else {
+      await sock.sendMessage(jid, { text });
+    }
+    return jid;
+  });
 }
 
 async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
@@ -242,14 +323,14 @@ function restoreActiveJobs() {
         config,
       };
       jobs.set(jobKey, job);
-      addJobLog(job, 'VPS bakım/restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
+      addJobLog(job, 'Sunucu restart sonrası iş otomatik olarak yeniden başlatıldı!', 'info');
       runJobLoop(job);
     }
   } catch {}
 }
 
 function addJobLog(job, message, type = 'info') {
-  const time = new Date().toLocaleTimeString('tr-TR', { hour12: false });
+  const time = trTimeNow();
   job.logs.unshift({ time, message, type });
   if (job.logs.length > 100) job.logs.pop();
 }
@@ -476,6 +557,29 @@ async function runJobLoop(job) {
     if (!acc.messages || acc.messages.length === 0) return;
 
     const accLoop = acc.loop !== undefined ? Boolean(acc.loop) : Boolean(job.config.loop);
+    const ownTargets = normalizeAccountTargets(acc);
+    const accTargets = [...(ownTargets.length > 0 ? ownTargets : job.config.targets)];
+
+    // WhatsApp için hedef isimlerini ilk başta JID'e kilitle
+    if (job.config.platform === 'whatsapp' && accTargets.length > 0) {
+      const phone = cleanPhone(acc.token);
+      try {
+        const session = await getOrCreateWaSocket(phone, false);
+        const isOpen = await waitForWaOpen(session, 20000);
+        if (isOpen) {
+          for (let t = 0; t < accTargets.length; t++) {
+            try {
+              const jid = await withWaLock(phone, () => resolveWhatsAppJid(phone, session.sock, accTargets[t]));
+              if (jid !== accTargets[t]) {
+                addJobLog(job, `[WA-KİLİT] "${accTargets[t]}" -> ${jid} kilitlendi (isim değişse de devam).`, 'info');
+                accTargets[t] = jid;
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+
     addJobLog(
       job,
       `Hesap #${accIdx + 1} başlatıldı (${acc.randDelay ? `${acc.minDelay}-${acc.maxDelay} sn rastgele` : `${Math.max(1, Number(acc.delaySec) || 2)} sn`}, ${acc.messages.length} mesaj)`,
@@ -500,8 +604,6 @@ async function runJobLoop(job) {
         }
 
         const accDelay = getAccountDelaySec(acc, job.config.delaySec);
-        const ownTargets = normalizeAccountTargets(acc);
-        const accTargets = ownTargets.length > 0 ? ownTargets : job.config.targets;
 
         if (!accTargets || accTargets.length === 0) {
           addJobLog(job, `Hesap #${accIdx + 1} için hedef / özel Chat ID yok, atlandı.`, 'error');
@@ -541,7 +643,8 @@ async function runJobLoop(job) {
             } else if (job.config.platform === 'discord') {
               await sendDiscord(acc.token.trim(), target, finalMsg, useImgData, useImgName);
             } else if (job.config.platform === 'whatsapp') {
-              await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, useImgData, useImgName);
+              const resolvedJid = await sendWhatsAppMessage(acc.token.trim(), target, finalMsg, useImgData, useImgName);
+              if (resolvedJid && resolvedJid !== target) accTargets[tIdx] = resolvedJid;
             }
             successCount++;
             job.lastMessage = finalMsg;
@@ -601,7 +704,7 @@ app.post('/wa/pair', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz (Örn: 905551234567)' });
     }
     const session = await getOrCreateWaSocket(phone, true);
-    await new Promise((r) => setTimeout(r, 2000));
+    await new Promise((r) => setTimeout(r, 2500));
     const code = await session.sock.requestPairingCode(phone);
     const formatted = code.match(/.{1,4}/g)?.join('-') || code;
     res.json({ ok: true, alreadyPaired: false, code: formatted });
@@ -872,7 +975,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
           delaySec: Math.max(1, Number(a.delaySec) || job.config.delaySec || 2),
           loop: a.loop !== undefined ? Boolean(a.loop) : (oldAcc.loop !== undefined ? Boolean(oldAcc.loop) : Boolean(job.config.loop)),
           randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : (oldAcc.randomSuffix !== undefined ? Boolean(oldAcc.randomSuffix) : Boolean(job.config.randomSuffix)),
-          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(oldAcc.randomEmoji) : Boolean(job.config.randomEmoji)),
+          randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config.randomEmoji)),
           randDelay: a.randDelay !== undefined ? Boolean(a.randDelay) : Boolean(oldAcc.randDelay),
           minDelay: Number(a.minDelay) || Number(oldAcc.minDelay) || 3,
           maxDelay: Number(a.maxDelay) || Number(oldAcc.maxDelay) || 8,
