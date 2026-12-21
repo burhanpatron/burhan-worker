@@ -17,7 +17,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 8080;
 const WORKER_SELF_URL =
   process.env.RAILWAY_PUBLIC_DOMAIN
     ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
@@ -53,6 +53,25 @@ const WA_AUTH_DIR = path.join(__dirname, 'wa_auth');
 const WA_GROUP_CACHE_FILE = path.join(__dirname, 'wa_group_cache.json');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
+
+function withTimeout(promise, ms, label = 'timeout') {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} (${ms}ms)`)), ms)),
+  ]);
+}
+
+function parseTgTarget(raw) {
+  const s = String(raw || '').trim();
+  if (/^-?\d+$/.test(s)) {
+    try {
+      return BigInt(s);
+    } catch {
+      return Number(s);
+    }
+  }
+  return s;
+}
 
 function extractErrText(err) {
   if (!err) return '';
@@ -354,8 +373,8 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
 
 function createGramClient(sessionStr) {
   return new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-    connectionRetries: 5,
-    autoReconnect: true,
+    connectionRetries: 2,
+    autoReconnect: false,
     retryDelay: 2500,
     useWSS: false,
   });
@@ -363,7 +382,7 @@ function createGramClient(sessionStr) {
 
 async function safeDisconnectGram(client) {
   if (!client) return;
-  try { await client.disconnect(); } catch {}
+  try { await withTimeout(client.disconnect(), 4000, 'tg_disconnect'); } catch {}
   try { if (client._sender) await client._sender.terminate?.(); } catch {}
 }
 
@@ -371,18 +390,18 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
   let client = tgClients.get(sessionStr);
   if (!client) {
     client = createGramClient(sessionStr);
-    await client.connect();
+    await withTimeout(client.connect(), 20000, 'tg_connect');
     tgClients.set(sessionStr, client);
     return client;
   }
   if (!client.connected) {
     addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
     try {
-      await client.connect();
+      await withTimeout(client.connect(), 20000, 'tg_reconnect');
     } catch {
       await safeDisconnectGram(client);
       client = createGramClient(sessionStr);
-      await client.connect();
+      await withTimeout(client.connect(), 20000, 'tg_reconnect_fresh');
       tgClients.set(sessionStr, client);
     }
     addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
@@ -398,15 +417,19 @@ async function verifyKeyAlive(accessKey) {
   if (!SUPABASE_URL || !SUPABASE_KEY) return true;
 
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_and_lock_key`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-      },
-      body: JSON.stringify({ input_key: normalized }),
-    });
+    const res = await withTimeout(
+      fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_and_lock_key`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+        body: JSON.stringify({ input_key: normalized }),
+      }),
+      8000,
+      'supabase_key_check'
+    );
 
     if (res.status === 401 || res.status === 403 || res.status === 404) {
       return false;
@@ -724,14 +747,15 @@ async function runJobLoop(job) {
           try {
             if (job.config.platform === 'telegram' && acc.mode === 'user') {
               const client = await ensureTelegramConnected(acc.token.trim(), tgClients, job, accIdx);
+              const peer = parseTgTarget(target);
               const parsed = parseDataUrl(useImgData, useImgName);
               if (parsed) {
                 const fileObj = new CustomFile(parsed.filename, parsed.buffer.length, '', parsed.buffer);
-                await client.sendFile(target, { file: fileObj, caption: finalMsg });
+                await withTimeout(client.sendFile(peer, { file: fileObj, caption: finalMsg }), 30000, 'tg_send_file');
               } else if (useImgUrl) {
-                await client.sendFile(target, { file: useImgUrl, caption: finalMsg });
+                await withTimeout(client.sendFile(peer, { file: useImgUrl, caption: finalMsg }), 30000, 'tg_send_url');
               } else {
-                await client.sendMessage(target, { message: finalMsg });
+                await withTimeout(client.sendMessage(peer, { message: finalMsg }), 20000, 'tg_send_msg');
               }
             } else if (job.config.platform === 'telegram') {
               await sendTelegramBot(acc.token.trim(), target, finalMsg, useImgData, useImgName, useImgUrl);
@@ -1128,7 +1152,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`HASDEDELER TOOL worker ${PORT} portunda çalışıyor.`);
   restoreActiveJobs();
   setInterval(() => {
