@@ -54,6 +54,10 @@ const WA_GROUP_CACHE_FILE = path.join(__dirname, 'wa_group_cache.json');
 
 if (!fs.existsSync(WA_AUTH_DIR)) fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function withTimeout(promise, ms, label = 'timeout') {
   return Promise.race([
     promise,
@@ -79,9 +83,17 @@ function extractErrText(err) {
   return `${err.message || ''} ${err.stack || ''} ${err.errorMessage || ''}`.trim();
 }
 
+function extractFloodWaitSeconds(err) {
+  const text = extractErrText(err);
+  if (typeof err?.seconds === 'number' && err.seconds > 0) return err.seconds;
+  const m = text.match(/FLOOD_WAIT_(\d+)|wait of (\d+) seconds/i);
+  if (m) return Number(m[1] || m[2]) || 0;
+  return 0;
+}
+
 function isSafeToSwallowError(err) {
   const text = extractErrText(err);
-  return /_updateloop|update loop|updates\.js|gramjs|sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|enotfound|eai_again|socket hang up|fetch failed|auth_key_duplicated/i.test(
+  return /_updateloop|update loop|updates\.js|gramjs|sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|enotfound|eai_again|socket hang up|fetch failed|auth_key_duplicated|disconnect/i.test(
     text
   );
 }
@@ -89,25 +101,26 @@ function isSafeToSwallowError(err) {
 process.on('unhandledRejection', (reason) => {
   const text = extractErrText(reason);
   if (isSafeToSwallowError(reason)) {
-    console.warn('[GUARD-REJECTION]', text.slice(0, 240));
+    console.warn('[GUARD-REJECTION]', text.slice(0, 200));
   } else {
-    console.error('[UNHANDLED]', text.slice(0, 400));
+    console.error('[UNHANDLED]', text.slice(0, 350));
   }
 });
 
 process.on('uncaughtException', (err) => {
   const text = extractErrText(err);
   if (isSafeToSwallowError(err)) {
-    console.warn('[GUARD-EXCEPTION]', text.slice(0, 240));
+    console.warn('[GUARD-EXCEPTION]', text.slice(0, 200));
     return;
   }
-  console.error('[UNCAUGHT]', text.slice(0, 400));
+  console.error('[UNCAUGHT]', text.slice(0, 350));
 });
 
 const jobs = new Map();
 const revokedKeys = new Set();
 const waSessions = new Map();
 const waLocks = new Map();
+const tgLocks = new Map();
 
 let waGroupCache = new Map();
 let waCacheDirty = false;
@@ -130,14 +143,18 @@ function flushWaGroupCache() {
 }
 
 loadWaGroupCache();
-setInterval(flushWaGroupCache, 5000);
+setInterval(flushWaGroupCache, 10000);
 
-function withWaLock(phone, fn) {
-  const prev = waLocks.get(phone) || Promise.resolve();
+function withKeyLock(lockMap, key, fn) {
+  const prev = lockMap.get(key) || Promise.resolve();
   const next = prev.then(fn, fn);
   const safeNext = next.catch(() => {});
-  waLocks.set(phone, safeNext);
+  lockMap.set(key, safeNext);
   return next;
+}
+
+function withWaLock(phone, fn) {
+  return withKeyLock(waLocks, phone, fn);
 }
 
 function cleanPhone(raw) {
@@ -190,13 +207,13 @@ function normalizeAccountTargets(acc) {
   return [];
 }
 
-function getAccountDelaySec(acc, fallbackDelay = 2) {
+function getAccountDelaySec(acc, fallbackDelay = 5) {
   if (acc.randDelay) {
-    const min = Math.min(10000, Math.max(1, Number(acc.minDelay) || 3));
-    const max = Math.min(10000, Math.max(min, Number(acc.maxDelay) || 8));
+    const min = Math.min(10000, Math.max(1, Number(acc.minDelay) || 5));
+    const max = Math.min(10000, Math.max(min, Number(acc.maxDelay) || 9));
     return Math.floor(Math.random() * (max - min + 1)) + min;
   }
-  return Math.min(10000, Math.max(1, Number(acc.delaySec) || Number(fallbackDelay) || 2));
+  return Math.min(10000, Math.max(1, Number(acc.delaySec) || Number(fallbackDelay) || 5));
 }
 
 function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
@@ -216,12 +233,12 @@ function applyDecorations(text, useRandomSuffix, useRandomEmoji, emojiList) {
 function formatErrorLog(accIdx, target, errMsg) {
   const s = String(errMsg || '');
   if (/flood_wait|peer_flood|too many requests|rate limit|\b429\b|spam|slowmode_wait/i.test(s)) {
-    return { text: `[HATA #${accIdx + 1}] -> ${target}: [! SPAM TESPİTİ !]`, type: 'spam' };
+    return { text: `[HATA #${accIdx + 1}] -> ${target}: [! SPAM / FLOOD_WAIT !]`, type: 'spam' };
   }
   if (/not enough rights|chat_send_plain_forbidden|chat_write_forbidden|user_banned_in_channel|restricted|muted|missing permissions|cannot send messages|forbidden/i.test(s)) {
     return { text: `[HATA #${accIdx + 1}] -> ${target}: [! MUTE TESPİTİ !]`, type: 'mute' };
   }
-  return { text: `[HATA #${accIdx + 1}] -> ${target}: ${s}`, type: 'error' };
+  return { text: `[HATA #${accIdx + 1}] -> ${target}: ${s.slice(0, 140)}`, type: 'error' };
 }
 
 async function clearWaSession(rawPhone) {
@@ -325,7 +342,7 @@ async function waitForWaOpen(sessionObj, timeoutMs = 20000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (sessionObj.ready) return true;
-    await new Promise((r) => setTimeout(r, 500));
+    await sleep(500);
   }
   return sessionObj.ready;
 }
@@ -373,10 +390,11 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
 
 function createGramClient(sessionStr) {
   return new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-    connectionRetries: 2,
-    autoReconnect: false,
-    retryDelay: 2500,
+    connectionRetries: 8,
+    retryDelay: 4000,
+    autoReconnect: true,
     useWSS: false,
+    requestRetries: 3,
   });
 }
 
@@ -386,27 +404,42 @@ async function safeDisconnectGram(client) {
   try { if (client._sender) await client._sender.terminate?.(); } catch {}
 }
 
-async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx) {
-  let client = tgClients.get(sessionStr);
-  if (!client) {
-    client = createGramClient(sessionStr);
-    await withTimeout(client.connect(), 20000, 'tg_connect');
-    tgClients.set(sessionStr, client);
-    return client;
-  }
-  if (!client.connected) {
-    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
-    try {
-      await withTimeout(client.connect(), 20000, 'tg_reconnect');
-    } catch {
+async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx, forceFresh = false) {
+  const lockKey = String(sessionStr || '').trim();
+  return withKeyLock(tgLocks, lockKey, async () => {
+    let client = tgClients.get(lockKey);
+
+    if (forceFresh && client) {
+      tgClients.delete(lockKey);
       await safeDisconnectGram(client);
-      client = createGramClient(sessionStr);
-      await withTimeout(client.connect(), 20000, 'tg_reconnect_fresh');
-      tgClients.set(sessionStr, client);
+      client = null;
+      await sleep(2500);
     }
-    addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
-  }
-  return client;
+
+    if (!client) {
+      client = createGramClient(lockKey);
+      await withTimeout(client.connect(), 25000, 'tg_connect');
+      tgClients.set(lockKey, client);
+      return client;
+    }
+
+    if (!client.connected) {
+      addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
+      try {
+        await withTimeout(client.connect(), 25000, 'tg_reconnect');
+      } catch {
+        tgClients.delete(lockKey);
+        await safeDisconnectGram(client);
+        await sleep(3000);
+        client = createGramClient(lockKey);
+        await withTimeout(client.connect(), 25000, 'tg_reconnect_fresh');
+        tgClients.set(lockKey, client);
+      }
+      addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
+    }
+
+    return client;
+  });
 }
 
 async function verifyKeyAlive(accessKey) {
@@ -563,7 +596,7 @@ function saveActiveJobs() {
       }
       fs.writeFile(JOBS_FILE, JSON.stringify(data), () => {});
     } catch {}
-  }, 1500);
+  }, 2000);
 }
 
 function restoreActiveJobs() {
@@ -613,13 +646,13 @@ function buildMonitorSnapshot(config) {
         mode: a.mode || 'bot',
         chatId: accTargets.join(', '),
         targets: accTargets,
-        delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 2),
+        delaySec: Math.max(1, Number(a.delaySec) || Number(config.delaySec) || 5),
         loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(config.loop),
         randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(config.randomSuffix),
         randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(config.randomEmoji),
         randDelay: Boolean(a.randDelay),
-        minDelay: Number(a.minDelay) || 3,
-        maxDelay: Number(a.maxDelay) || 8,
+        minDelay: Number(a.minDelay) || 5,
+        maxDelay: Number(a.maxDelay) || 9,
         hasImage: Boolean(a.imageData || a.imageUrl || config.imageData || config.imageUrl),
         imageName: a.imageName || config.imageName || '',
         lineCount: Array.isArray(a.messages) ? a.messages.length : 0,
@@ -663,10 +696,10 @@ async function runJobLoop(job) {
       const acc = job.config.accounts[i];
       if (acc.mode !== 'user') continue;
       try {
-        await ensureTelegramConnected(acc.token.trim(), tgClients, job, i);
+        await ensureTelegramConnected(acc.token.trim(), tgClients, job, i, false);
         addJobLog(job, `Hesap #${i + 1} (StringSession) bağlandı.`, 'success');
       } catch (err) {
-        addJobLog(job, `Hesap #${i + 1} bağlanamadı: ${err.message}`, 'error');
+        addJobLog(job, `Hesap #${i + 1} bağlanamadı: ${extractErrText(err).slice(0, 100)}`, 'error');
       }
     }
   }
@@ -708,7 +741,7 @@ async function runJobLoop(job) {
           break;
         }
 
-        if (Date.now() - job.lastKeyCheck > 5000) {
+        if (Date.now() - job.lastKeyCheck > 30000) {
           job.lastKeyCheck = Date.now();
           const alive = await verifyKeyAlive(keyOwner);
           if (!alive) {
@@ -746,16 +779,37 @@ async function runJobLoop(job) {
 
           try {
             if (job.config.platform === 'telegram' && acc.mode === 'user') {
-              const client = await ensureTelegramConnected(acc.token.trim(), tgClients, job, accIdx);
+              const sessionKey = acc.token.trim();
               const peer = parseTgTarget(target);
               const parsed = parseDataUrl(useImgData, useImgName);
-              if (parsed) {
-                const fileObj = new CustomFile(parsed.filename, parsed.buffer.length, '', parsed.buffer);
-                await withTimeout(client.sendFile(peer, { file: fileObj, caption: finalMsg }), 30000, 'tg_send_file');
-              } else if (useImgUrl) {
-                await withTimeout(client.sendFile(peer, { file: useImgUrl, caption: finalMsg }), 30000, 'tg_send_url');
-              } else {
-                await withTimeout(client.sendMessage(peer, { message: finalMsg }), 20000, 'tg_send_msg');
+
+              const doSend = async (client) => {
+                if (parsed) {
+                  const fileObj = new CustomFile(parsed.filename, parsed.buffer.length, '', parsed.buffer);
+                  await withTimeout(client.sendFile(peer, { file: fileObj, caption: finalMsg }), 35000, 'tg_send_file');
+                } else if (useImgUrl) {
+                  await withTimeout(client.sendFile(peer, { file: useImgUrl, caption: finalMsg }), 35000, 'tg_send_url');
+                } else {
+                  await withTimeout(client.sendMessage(peer, { message: finalMsg }), 25000, 'tg_send_msg');
+                }
+              };
+
+              let client = await ensureTelegramConnected(sessionKey, tgClients, job, accIdx, false);
+              try {
+                await doSend(client);
+              } catch (sendErr) {
+                const floodSec = extractFloodWaitSeconds(sendErr);
+                if (floodSec > 0) {
+                  addJobLog(job, `[FLOOD_WAIT] ${floodSec}sn bekleniyor...`, 'spam');
+                  await sleep(Math.min(floodSec, 120) * 1000);
+                  client = await ensureTelegramConnected(sessionKey, tgClients, job, accIdx, false);
+                  await doSend(client);
+                } else if (isSafeToSwallowError(sendErr)) {
+                  client = await ensureTelegramConnected(sessionKey, tgClients, job, accIdx, true);
+                  await doSend(client);
+                } else {
+                  throw sendErr;
+                }
               }
             } else if (job.config.platform === 'telegram') {
               await sendTelegramBot(acc.token.trim(), target, finalMsg, useImgData, useImgName, useImgUrl);
@@ -773,12 +827,6 @@ async function runJobLoop(job) {
             const errMsg = extractErrText(err);
             const formatted = formatErrorLog(accIdx, target, errMsg);
             addJobLog(job, formatted.text, formatted.type);
-
-            if (job.config.platform === 'telegram' && acc.mode === 'user' && isSafeToSwallowError(err)) {
-              const oldClient = tgClients.get(acc.token.trim());
-              tgClients.delete(acc.token.trim());
-              await safeDisconnectGram(oldClient);
-            }
           }
         }
 
@@ -787,12 +835,14 @@ async function runJobLoop(job) {
         job.errorCount = errorCount;
 
         if (!job.shouldStop && (mIdx < currentMsgs.length - 1 || accLoop)) {
-          for (let s = accDelay; s > 0; s--) {
+          const jitter = acc.randDelay ? 0 : Math.floor(Math.random() * 2);
+          const waitSec = accDelay + jitter;
+          for (let s = waitSec; s > 0; s--) {
             if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) {
               job.shouldStop = true;
               break;
             }
-            await new Promise((r) => setTimeout(r, 1000));
+            await sleep(1000);
           }
         }
       }
@@ -823,7 +873,7 @@ app.post('/wa/pair', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Geçerli bir telefon numarası giriniz.' });
     }
     const session = await getOrCreateWaSocket(phone, true);
-    await new Promise((r) => setTimeout(r, 2500));
+    await sleep(2500);
     const code = await session.sock.requestPairingCode(phone);
     const formatted = code.match(/.{1,4}/g)?.join('-') || code;
     res.json({ ok: true, alreadyPaired: false, code: formatted });
@@ -855,7 +905,7 @@ app.post('/start', async (req, res) => {
     tokens = [],
     targets = [],
     messages = [],
-    delaySec = 2,
+    delaySec = 5,
     loop = false,
     randomSuffix = false,
     randomEmoji = false,
@@ -888,13 +938,13 @@ app.post('/start', async (req, res) => {
         mode: a.mode || mode || 'bot',
         chatId: accTargets.join(', '),
         targets: accTargets,
-        delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || Number(delaySec) || 2)),
+        delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || Number(delaySec) || 5)),
         loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(loop),
         randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(randomSuffix),
         randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(randomEmoji),
         randDelay: Boolean(a.randDelay),
-        minDelay: Math.min(10000, Math.max(1, Number(a.minDelay) || 3)),
-        maxDelay: Math.min(10000, Math.max(1, Number(a.maxDelay) || 8)),
+        minDelay: Math.min(10000, Math.max(1, Number(a.minDelay) || 5)),
+        maxDelay: Math.min(10000, Math.max(1, Number(a.maxDelay) || 9)),
         imageData: a.imageData || '',
         imageName: a.imageName || '',
         imageUrl: a.imageUrl || '',
@@ -912,13 +962,13 @@ app.post('/start', async (req, res) => {
       mode: mode || 'bot',
       chatId: '',
       targets: [],
-      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 2)),
+      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 5)),
       loop: Boolean(loop),
       randomSuffix: Boolean(randomSuffix),
       randomEmoji: Boolean(randomEmoji),
       randDelay: false,
-      minDelay: 3,
-      maxDelay: 8,
+      minDelay: 5,
+      maxDelay: 9,
       imageData: '',
       imageName: '',
       imageUrl: '',
@@ -958,7 +1008,7 @@ app.post('/start', async (req, res) => {
       platform,
       accounts: normalizedAccounts,
       targets: normalizedTargets,
-      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 2)),
+      delaySec: Math.min(10000, Math.max(1, Number(delaySec) || 5)),
       loop: Boolean(loop),
       randomSuffix: Boolean(randomSuffix),
       randomEmoji: Boolean(randomEmoji),
@@ -1049,13 +1099,13 @@ app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
       mode: a.mode || 'bot',
       chatId: a.chatId || '',
       targets: a.targets || [],
-      delaySec: a.delaySec || job.config?.delaySec || 2,
+      delaySec: a.delaySec || job.config?.delaySec || 5,
       loop: a.loop !== undefined ? Boolean(a.loop) : Boolean(job.config?.loop),
       randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : Boolean(job.config?.randomSuffix),
       randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : Boolean(job.config?.randomEmoji),
       randDelay: Boolean(a.randDelay),
-      minDelay: Number(a.minDelay) || 3,
-      maxDelay: Number(a.maxDelay) || 8,
+      minDelay: Number(a.minDelay) || 5,
+      maxDelay: Number(a.maxDelay) || 9,
       hasImage: Boolean(a.imageData || a.imageUrl || job.config?.imageData || job.config?.imageUrl),
       imageName: a.imageName || '',
       messages: a.messages || [],
@@ -1082,7 +1132,7 @@ app.get('/api/super/jobs', checkSuperAdmin, (_req, res) => {
       },
       config: {
         targets: job.config?.targets || [],
-        delaySec: job.config?.delaySec || 2,
+        delaySec: job.config?.delaySec || 5,
         loop: Boolean(job.config?.loop),
         randomSuffix: Boolean(job.config?.randomSuffix),
         randomEmoji: Boolean(job.config?.randomEmoji),
@@ -1126,13 +1176,13 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
           mode: a.mode || oldAcc.mode || 'bot',
           chatId: accTargets.join(', '),
           targets: accTargets,
-          delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || job.config.delaySec || 2)),
+          delaySec: Math.min(10000, Math.max(1, Number(a.delaySec) || job.config.delaySec || 5)),
           loop: a.loop !== undefined ? Boolean(a.loop) : (oldAcc.loop !== undefined ? Boolean(oldAcc.loop) : Boolean(job.config.loop)),
           randomSuffix: a.randomSuffix !== undefined ? Boolean(a.randomSuffix) : (oldAcc.randomSuffix !== undefined ? Boolean(oldAcc.randomSuffix) : Boolean(job.config.randomSuffix)),
           randomEmoji: a.randomEmoji !== undefined ? Boolean(a.randomEmoji) : (oldAcc.randomEmoji !== undefined ? Boolean(oldAcc.randomEmoji) : Boolean(job.config.randomEmoji)),
           randDelay: a.randDelay !== undefined ? Boolean(a.randDelay) : Boolean(oldAcc.randDelay),
-          minDelay: Number(a.minDelay) || Number(oldAcc.minDelay) || 3,
-          maxDelay: Number(a.maxDelay) || Number(oldAcc.maxDelay) || 8,
+          minDelay: Number(a.minDelay) || Number(oldAcc.minDelay) || 5,
+          maxDelay: Number(a.maxDelay) || Number(oldAcc.maxDelay) || 9,
           imageData: a.imageData !== undefined ? a.imageData : (oldAcc.imageData || ''),
           imageName: a.imageName !== undefined ? a.imageName : (oldAcc.imageName || ''),
           imageUrl: a.imageUrl !== undefined ? a.imageUrl : (oldAcc.imageUrl || ''),
@@ -1157,5 +1207,5 @@ app.listen(PORT, '0.0.0.0', () => {
   restoreActiveJobs();
   setInterval(() => {
     fetch(`${WORKER_SELF_URL}/ping`).catch(() => {});
-  }, 60 * 1000);
+  }, 4 * 60 * 1000);
 });
