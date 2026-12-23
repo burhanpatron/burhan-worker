@@ -93,7 +93,7 @@ function extractFloodWaitSeconds(err) {
 
 function isSafeToSwallowError(err) {
   const text = extractErrText(err);
-  return /no more data left to read|need -|_updateloop|update loop|updates\.js|gramjs|sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|enotfound|eai_again|socket hang up|fetch failed|auth_key_duplicated|disconnect/i.test(
+  return /no more data left to read|need -|_updateloop|update loop|updates\.js|gramjs|attempts|listontimeout|sessioncipher|libsignal|bad mac|decrypt|prekey|no matching sessions|message counter|sender key|ratchet|timeout|not connected|connection|econnreset|etimedout|enotfound|eai_again|socket hang up|fetch failed|auth_key_duplicated|disconnect/i.test(
     text
   );
 }
@@ -388,6 +388,15 @@ async function sendWhatsAppMessage(rawPhone, targetNameOrJid, text, imageData, i
   });
 }
 
+function silenceGramLoop(client) {
+  if (!client) return;
+  try {
+    if (typeof client._updateLoop === 'function') {
+      client._updateLoop = async () => {};
+    }
+  } catch {}
+}
+
 function createGramClient(sessionStr) {
   const client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
     connectionRetries: 8,
@@ -397,17 +406,13 @@ function createGramClient(sessionStr) {
     useWSS: false,
     requestRetries: 3,
   });
-  if (client._updateLoop) {
-    client._updateLoop = async () => {};
-  }
+  silenceGramLoop(client);
   return client;
 }
 
 async function safeDisconnectGram(client) {
   if (!client) return;
-  try {
-    if (client._updateLoop) client._updateLoop = async () => {};
-  } catch {}
+  silenceGramLoop(client);
   try { await withTimeout(client.disconnect(), 4000, 'tg_disconnect'); } catch {}
   try { if (client._sender) await client._sender.terminate?.(); } catch {}
 }
@@ -427,7 +432,7 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx, force
     if (!client) {
       client = createGramClient(lockKey);
       await withTimeout(client.connect(), 25000, 'tg_connect');
-      if (client._updateLoop) client._updateLoop = async () => {};
+      silenceGramLoop(client);
       tgClients.set(lockKey, client);
       return client;
     }
@@ -436,14 +441,14 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx, force
       addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
       try {
         await withTimeout(client.connect(), 25000, 'tg_reconnect');
-        if (client._updateLoop) client._updateLoop = async () => {};
+        silenceGramLoop(client);
       } catch {
         tgClients.delete(lockKey);
         await safeDisconnectGram(client);
         await sleep(3000);
         client = createGramClient(lockKey);
         await withTimeout(client.connect(), 25000, 'tg_reconnect_fresh');
-        if (client._updateLoop) client._updateLoop = async () => {};
+        silenceGramLoop(client);
         tgClients.set(lockKey, client);
       }
       addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
