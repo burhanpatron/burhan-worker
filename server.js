@@ -98,22 +98,29 @@ function isSafeToSwallowError(err) {
   );
 }
 
+const QUIET_GUARD_LOGS = process.env.QUIET_GUARD_LOGS !== 'false';
+const tgReconnectCooldown = new Map();
+
+function logGuard(tag, err) {
+  if (QUIET_GUARD_LOGS) return;
+  const text = extractErrText(err);
+  console.warn(`[${tag}]`, text.slice(0, 200));
+}
+
 process.on('unhandledRejection', (reason) => {
-  const text = extractErrText(reason);
   if (isSafeToSwallowError(reason)) {
-    console.warn('[GUARD-REJECTION]', text.slice(0, 200));
+    logGuard('GUARD-REJECTION', reason);
   } else {
-    console.error('[UNHANDLED]', text.slice(0, 350));
+    console.error('[UNHANDLED]', extractErrText(reason).slice(0, 350));
   }
 });
 
 process.on('uncaughtException', (err) => {
-  const text = extractErrText(err);
   if (isSafeToSwallowError(err)) {
-    console.warn('[GUARD-EXCEPTION]', text.slice(0, 200));
+    logGuard('GUARD-EXCEPTION', err);
     return;
   }
-  console.error('[UNCAUGHT]', text.slice(0, 350));
+  console.error('[UNCAUGHT]', extractErrText(err).slice(0, 350));
 });
 
 const jobs = new Map();
@@ -438,17 +445,26 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx, force
     }
 
     if (!client.connected) {
+      const now = Date.now();
+      const cooldownUntil = tgReconnectCooldown.get(lockKey) || 0;
+      if (now < cooldownUntil) {
+        throw new Error('tg_reconnect_cooldown');
+      }
+
       addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} yeniden bağlanıyor...`, 'info');
       try {
         await withTimeout(client.connect(), 25000, 'tg_reconnect');
         silenceGramLoop(client);
+        tgReconnectCooldown.delete(lockKey);
       } catch {
+        tgReconnectCooldown.set(lockKey, Date.now() + 15000);
         tgClients.delete(lockKey);
         await safeDisconnectGram(client);
         await sleep(3000);
         client = createGramClient(lockKey);
         await withTimeout(client.connect(), 25000, 'tg_reconnect_fresh');
         silenceGramLoop(client);
+        tgReconnectCooldown.delete(lockKey);
         tgClients.set(lockKey, client);
       }
       addJobLog(job, `[OTO-BAĞLANMA] Hesap #${accIdx + 1} tekrar bağlandı.`, 'success');
