@@ -3,7 +3,7 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const pino = require('pino');
-const { TelegramClient } = require('telegram');
+const { TelegramClient, Logger } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
 const {
@@ -401,17 +401,35 @@ function silenceGramLoop(client) {
     if (typeof client._updateLoop === 'function') {
       client._updateLoop = async () => {};
     }
+    if (client._updatesErrorHandler) {
+      client._updatesErrorHandler = async () => {};
+    }
+    if (client._loopStarted !== undefined) {
+      client._loopStarted = false;
+    }
   } catch {}
 }
 
+function createSilentGramLogger() {
+  try {
+    const logger = new Logger('none');
+    if (typeof logger.setLevel === 'function') logger.setLevel('none');
+    return logger;
+  } catch {
+    return undefined;
+  }
+}
+
 function createGramClient(sessionStr) {
+  const silentLogger = createSilentGramLogger();
   const client = new TelegramClient(new StringSession(sessionStr), TG_API_ID, TG_API_HASH, {
-    connectionRetries: 8,
+    connectionRetries: 5,
     retryDelay: 4000,
-    autoReconnect: true,
+    autoReconnect: false,
     receiveUpdates: false,
     useWSS: false,
-    requestRetries: 3,
+    requestRetries: 2,
+    ...(silentLogger ? { baseLogger: silentLogger } : {}),
   });
   silenceGramLoop(client);
   return client;
@@ -457,7 +475,7 @@ async function ensureTelegramConnected(sessionStr, tgClients, job, accIdx, force
         silenceGramLoop(client);
         tgReconnectCooldown.delete(lockKey);
       } catch {
-        tgReconnectCooldown.set(lockKey, Date.now() + 15000);
+        tgReconnectCooldown.set(lockKey, Date.now() + 20000);
         tgClients.delete(lockKey);
         await safeDisconnectGram(client);
         await sleep(3000);
@@ -923,6 +941,10 @@ app.post('/wa/logout', async (req, res) => {
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+app.get('/', (_req, res) => {
+  res.json({ ok: true, service: 'burhan-worker', time: new Date().toISOString() });
 });
 
 app.get('/ping', (_req, res) => {
