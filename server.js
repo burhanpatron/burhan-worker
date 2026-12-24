@@ -553,7 +553,7 @@ function stopJobsByAccessKey(accessKey, reason = 'Key silindiği için iş durdu
       stoppedCount++;
     }
   }
-  saveActiveJobs();
+  saveActiveJobsNow();
   return stoppedCount;
 }
 
@@ -631,21 +631,37 @@ function sanitizeConfigForDisk(config) {
   };
 }
 
+function buildJobsSnapshotPayload() {
+  const data = {};
+  for (const [k, job] of jobs.entries()) {
+    const keyOwner = String(job.config?.accessKey || '').trim().toUpperCase();
+    if (job.isRunning && !job.shouldStop && (isPrivilegedKey(keyOwner) || !revokedKeys.has(keyOwner))) {
+      data[k] = {
+        config: sanitizeConfigForDisk(job.config),
+        cursors: job.cursors || {},
+        successCount: job.successCount || 0,
+        errorCount: job.errorCount || 0,
+      };
+    }
+  }
+  return data;
+}
+
+function saveActiveJobsNow() {
+  try {
+    const payload = JSON.stringify(buildJobsSnapshotPayload());
+    const tmpFile = `${JOBS_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, payload, 'utf8');
+    fs.renameSync(tmpFile, JOBS_FILE);
+  } catch {}
+}
+
 let saveTimer = null;
 function saveActiveJobs() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    try {
-      const data = {};
-      for (const [k, job] of jobs.entries()) {
-        const keyOwner = String(job.config?.accessKey || '').trim().toUpperCase();
-        if (job.isRunning && !job.shouldStop && (isPrivilegedKey(keyOwner) || !revokedKeys.has(keyOwner))) {
-          data[k] = sanitizeConfigForDisk(job.config);
-        }
-      }
-      fs.writeFile(JOBS_FILE, JSON.stringify(data), () => {});
-    } catch {}
+    saveActiveJobsNow();
   }, 2000);
 }
 
@@ -654,10 +670,16 @@ function restoreActiveJobs() {
     if (!fs.existsSync(JOBS_FILE)) return;
     const raw = fs.readFileSync(JOBS_FILE, 'utf8');
     const saved = JSON.parse(raw || '{}');
-    for (const [jobKey, config] of Object.entries(saved)) {
+    for (const [jobKey, entry] of Object.entries(saved)) {
+      if (!entry) continue;
+      const isWrapped = Boolean(entry.config);
+      const config = isWrapped ? entry.config : entry;
+      const cursors = isWrapped && entry.cursors && typeof entry.cursors === 'object' ? entry.cursors : {};
       if (!config || !Array.isArray(config.accounts) || config.accounts.length === 0) continue;
+
       const keyOwner = String(config.accessKey || '').trim().toUpperCase();
       if (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner)) continue;
+
       const job = {
         isRunning: false,
         shouldStop: false,
@@ -665,17 +687,18 @@ function restoreActiveJobs() {
         statusLabel: 'Otomatik Kurtarıldı',
         processed: 0,
         total: 0,
-        successCount: 0,
-        errorCount: 0,
+        successCount: Number(entry.successCount) || 0,
+        errorCount: Number(entry.errorCount) || 0,
         lastMessage: '',
         countdownLabel: '',
         alert: null,
         logs: [],
         lastKeyCheck: 0,
+        cursors,
         config,
       };
       jobs.set(jobKey, job);
-      addJobLog(job, 'Restart sonrası iş otomatik geri yüklendi.', 'info');
+      addJobLog(job, 'Restart sonrası iş kaldığı yerden geri yüklendi.', 'info');
       runJobLoop(job);
     }
   } catch {}
@@ -722,9 +745,11 @@ async function runJobLoop(job) {
     job.statusLabel = 'Key Kapatıldı';
     job.alert = { message: 'Key geçersiz veya silinmiş, başlatılmadı.' };
     addJobLog(job, 'Key geçersiz veya silinmiş, başlatılmadı.', 'error');
-    saveActiveJobs();
+    saveActiveJobsNow();
     return;
   }
+
+  if (!job.cursors || typeof job.cursors !== 'object') job.cursors = {};
 
   job.isRunning = true;
   job.shouldStop = false;
@@ -735,7 +760,7 @@ async function runJobLoop(job) {
   job.countdownLabel = '';
   job.alert = null;
   job.lastKeyCheck = Date.now();
-  saveActiveJobs();
+  saveActiveJobsNow();
 
   addJobLog(job, `Başlatıldı: ${job.config.accounts.length} Hesap`, 'info');
 
@@ -783,13 +808,21 @@ async function runJobLoop(job) {
       } catch {}
     }
 
+    let isFirstCycle = true;
     do {
       const currentMsgs = acc.messages || [];
-      for (let mIdx = 0; mIdx < currentMsgs.length; mIdx++) {
+      const savedIdx = Number(job.cursors[accIdx]) || 0;
+      const startIdx = isFirstCycle && savedIdx < currentMsgs.length ? savedIdx : 0;
+      isFirstCycle = false;
+
+      for (let mIdx = startIdx; mIdx < currentMsgs.length; mIdx++) {
         if (job.shouldStop || (!isPrivilegedKey(keyOwner) && revokedKeys.has(keyOwner))) {
           job.shouldStop = true;
           break;
         }
+
+        job.cursors[accIdx] = mIdx;
+        saveActiveJobs();
 
         if (Date.now() - job.lastKeyCheck > 30000) {
           job.lastKeyCheck = Date.now();
@@ -896,6 +929,11 @@ async function runJobLoop(job) {
           }
         }
       }
+
+      if (!job.shouldStop) {
+        job.cursors[accIdx] = 0;
+        saveActiveJobs();
+      }
     } while (accLoop && !job.shouldStop);
   }
 
@@ -908,7 +946,7 @@ async function runJobLoop(job) {
     tgClients.clear();
     job.isRunning = false;
     job.countdownLabel = '';
-    saveActiveJobs();
+    saveActiveJobsNow();
     if (job.statusLabel !== 'Key Kapatıldı') {
       job.status = 'stopped';
       job.statusLabel = job.shouldStop ? 'Durduruldu' : 'Tamamlandı';
@@ -1058,6 +1096,7 @@ app.post('/start', async (req, res) => {
     alert: null,
     logs: [],
     lastKeyCheck: Date.now(),
+    cursors: {},
     config: {
       accessKey: normalizedKey,
       platform,
@@ -1089,7 +1128,7 @@ app.post('/stop', (req, res) => {
   const job = jobs.get(getJobKey(normalizedKey, platform));
   if (job) {
     job.shouldStop = true;
-    saveActiveJobs();
+    saveActiveJobsNow();
     addJobLog(job, 'Durdurma istendi.', 'info');
   }
   res.json({ ok: true });
@@ -1207,7 +1246,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
 
   if (action === 'stop') {
     job.shouldStop = true;
-    saveActiveJobs();
+    saveActiveJobsNow();
     addJobLog(job, '[SUPER ADMIN] Durduruldu.', 'error');
     return res.json({ ok: true });
   }
@@ -1245,7 +1284,7 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
         };
       });
     }
-    saveActiveJobs();
+    saveActiveJobsNow();
     addJobLog(job, '[SUPER ADMIN] Güncellendi.', 'info');
   }
 
@@ -1263,6 +1302,12 @@ app.post('/api/super/update', checkSuperAdmin, (req, res) => {
   }
 
   res.json({ ok: true });
+});
+
+process.on('SIGTERM', () => {
+  saveActiveJobsNow();
+  flushWaGroupCache();
+  process.exit(0);
 });
 
 app.listen(PORT, '0.0.0.0', () => {
